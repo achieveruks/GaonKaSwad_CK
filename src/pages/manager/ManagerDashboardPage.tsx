@@ -3,7 +3,8 @@ import { useAuth } from '../../context/AuthContext';
 import { useNavigation } from '../../context/NavigationContext';
 import { useProducts } from '../../context/ProductContext';
 import { Outlet, DeliveryZone, Product, FestiveEvent } from '../../types';
-import { getFestiveEvents } from '../../lib/festiveService';
+import { getFestiveEvents, syncClosedFestiveProducts } from '../../lib/festiveService';
+import { isFestiveEventExpired } from '../../lib/festiveUtils';
 import { FestiveProductionWidget } from '../../components/owner/FestiveProductionWidget';
 import {
   getOutlets,
@@ -245,10 +246,27 @@ export const ManagerDashboardPage: React.FC = () => {
       setOutletFestiveEvents([]);
       return;
     }
-    getFestiveEvents(currentOutlet.id, false, token || undefined)
-      .then((list) => setOutletFestiveEvents(Array.isArray(list) ? list : []))
-      .catch(() => setOutletFestiveEvents([]));
-  }, [currentOutlet?.id, token]);
+    let mounted = true;
+    (async () => {
+      try {
+        const syncRes = await syncClosedFestiveProducts();
+        if (mounted && syncRes.updatedCount > 0) {
+          refreshProducts({ skipReviews: true });
+        }
+      } catch {}
+      try {
+        const list = await getFestiveEvents(currentOutlet.id, false, token || undefined);
+        if (mounted) {
+          setOutletFestiveEvents(Array.isArray(list) ? list : []);
+        }
+      } catch {
+        if (mounted) setOutletFestiveEvents([]);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [currentOutlet?.id, token, refreshProducts]);
 
   const currentOutletZones = useMemo(() => {
     if (!currentOutlet) return [];
@@ -1432,36 +1450,43 @@ export const ManagerDashboardPage: React.FC = () => {
         )}
 
         {/* TAB 3: UTSAV SPECIALS LIVE PRODUCTION (Strictly Outlet-Isolated) */}
-        {activeTab === 'utsav' && currentOutlet && (
-          <div className="space-y-5">
-            <div>
-              <h1 className="text-xl font-black text-stone-900 font-heading tracking-tight">
-                Utsav Specials Production — {currentOutlet.name}
-              </h1>
-              <p className="text-xs text-stone-500">
-                Real-time confirmed pre-bookings, prep buffer quantities, and surplus menu conversion for your assigned kitchen.
-              </p>
-            </div>
-
-            {outletFestiveEvents.length === 0 ? (
-              <div className="bg-white border border-stone-200 rounded-2xl p-10 text-center space-y-2">
-                <Sparkles className="w-6 h-6 text-amber-700 mx-auto" />
-                <p className="text-sm font-bold text-stone-900">No Utsav Collections for {currentOutlet.name}</p>
+        {activeTab === 'utsav' && currentOutlet && (() => {
+          const activeOutletFestiveEvents = outletFestiveEvents.filter(
+            (ev) => ev.status !== 'completed' && !isFestiveEventExpired(ev)
+          );
+          return (
+            <div className="space-y-5">
+              <div>
+                <h1 className="text-xl font-black text-stone-900 font-heading tracking-tight">
+                  Utsav Specials Production — {currentOutlet.name}
+                </h1>
                 <p className="text-xs text-stone-500">
-                  When a festival collection is scheduled for this outlet, live confirmed bookings and prep buffers appear here automatically.
+                  Real-time confirmed pre-bookings, prep buffer quantities, and surplus menu conversion for your assigned kitchen.
                 </p>
               </div>
-            ) : (
-              <FestiveProductionWidget
-                events={outletFestiveEvents}
-                outlets={managedOutlets}
-                token={token}
-                lockedOutletId={currentOutlet.id}
-                onProductsChanged={() => refreshProducts()}
-              />
-            )}
-          </div>
-        )}
+
+              {activeOutletFestiveEvents.length === 0 ? (
+                <div className="bg-white border border-stone-200 rounded-2xl p-10 text-center space-y-2">
+                  <Sparkles className="w-6 h-6 text-amber-700 mx-auto" />
+                  <p className="text-sm font-bold text-stone-900">
+                    No Active Utsav Collections for {currentOutlet.name}
+                  </p>
+                  <p className="text-xs text-stone-500">
+                    When an active festival collection is scheduled for this outlet, live confirmed bookings and prep buffers appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                <FestiveProductionWidget
+                  events={activeOutletFestiveEvents}
+                  outlets={managedOutlets}
+                  token={token}
+                  lockedOutletId={currentOutlet.id}
+                  onProductsChanged={() => refreshProducts()}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* TAB 2: DELIVERY ZONES & PINS */}
         {activeTab === 'delivery-zones' && (

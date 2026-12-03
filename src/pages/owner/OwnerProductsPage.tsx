@@ -141,6 +141,18 @@ export const OwnerProductsPage: React.FC = () => {
   }, [allProducts, searchQuery, selectedCategory, selectedOutlet, selectedFestiveFilter, selectedStatus]);
 
   const handleToggleActive = async (id: string | number) => {
+    const target = allProducts.find((p) => String(p.id) === String(id));
+    if (
+      target &&
+      target.active === false &&
+      (target.category === 'utsav_specials' || target.category === 'utsav-specials') &&
+      !target.festiveEventId
+    ) {
+      setActionErrorMessage(
+        `"${target.name}" is in Utsav Specials without an active festival collection. Click Edit to assign an upcoming festival or move it to any regular menu category.`
+      );
+      return;
+    }
     setActionLoadingId(id);
     try {
       await toggleActive(id);

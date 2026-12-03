@@ -40,6 +40,46 @@
   animation: pulse-subtle 3s ease-in-out infinite;
 }
 
+@keyframes pin-bubble-float {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes pin-icon-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.65;
+  }
+  70%, 100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.animate-pin-bubble-float {
+  animation: pin-bubble-float 2.2s ease-in-out 0.25s infinite;
+}
+
+.animate-pin-bubble-float:hover,
+.animate-pin-bubble-float:focus-within {
+  animation-play-state: paused;
+}
+
+.animate-pin-icon-ring {
+  animation: pin-icon-ring 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pin-bubble-float,
+  .animate-pin-icon-ring {
+    animation: none !important;
+  }
+}
+
 /* Make browser native date picker indicator cover the full area so clicking anywhere opens calendar popup */
 .full-click-date-input {
   position: absolute;

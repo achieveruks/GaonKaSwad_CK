@@ -18,13 +18,23 @@ import { isSupabaseConfigured } from './supabase';
 let cachedOutlets: Outlet[] = [];
 let cachedZones: DeliveryZone[] = [];
 
-// Clean up any legacy localStorage keys to avoid confusion
+// Clean up any legacy localStorage keys from previous versions/rebrands to avoid confusion
 if (typeof window !== 'undefined') {
   try {
-    localStorage.removeItem('swadclick_outlets_cache_v1');
-    localStorage.removeItem('swadclick_zones_cache_v1');
-    localStorage.removeItem('gaonkaswad_outlets_cache_v1');
-    localStorage.removeItem('gaonkaswad_zones_cache_v1');
+    const legacyKeys = [
+      'swadclick_outlets_cache_v1',
+      'swadclick_zones_cache_v1',
+      'gaonkaswad_outlets_cache_v1',
+      'gaonkaswad_zones_cache_v1',
+      'gaonkaswad_cart_v1',
+      'gaonkaswad_customer_v1',
+      'gaonkaswad_location_v1',
+      'gaonkaswad_recent_pins_v1',
+      'gaonkaswad_customer_token_v1',
+      'gaonkaswad_cust_address_v1',
+      'gaonkaswad_cust_all_addresses_v1',
+    ];
+    legacyKeys.forEach((key) => localStorage.removeItem(key));
   } catch {}
 }
 

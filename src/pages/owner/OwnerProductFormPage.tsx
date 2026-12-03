@@ -6,6 +6,7 @@ import { useAuth } from '../../context/AuthContext';
 import { Product, Outlet, ProductOutletConfig, FestiveEvent } from '../../types';
 import { getOutlets } from '../../lib/locationService';
 import { getFestiveEvents, syncClosedFestiveProducts } from '../../lib/festiveService';
+import { isFestiveEventExpired } from '../../lib/festiveUtils';
 import { getCulinaryHighlights, CATEGORY_CULINARY_DEFAULTS, normalizeCategorySlug } from '../../utils/culinaryHighlights';
 import {
   ArrowLeft,
@@ -484,6 +485,16 @@ export const OwnerProductFormPage: React.FC<OwnerProductFormPageProps> = ({
       return;
     }
 
+    if (festiveEventId) {
+      const selectedEvent = availableFestiveEvents.find((ev) => String(ev.id) === String(festiveEventId));
+      if (selectedEvent && (selectedEvent.status === 'completed' || isFestiveEventExpired(selectedEvent))) {
+        setErrorMessage(
+          `"${selectedEvent.name}" has already ended. Please choose an active/upcoming festival or clear Festival Event Collection to list under a regular menu category.`
+        );
+        return;
+      }
+    }
+
     const assignedOutletIds = assignedOutletsList.map((o) => o.outletId);
 
     const productPayload: Partial<Product> = {
@@ -597,6 +608,18 @@ export const OwnerProductFormPage: React.FC<OwnerProductFormPageProps> = ({
           <div>
             <p className="font-bold">Festive Pre-Booking Window Closed — Auto-Transitioned</p>
             <p className="text-[11px] text-amber-900 mt-0.5">{autoTransitionNotice}</p>
+          </div>
+        </div>
+      )}
+
+      {mode === 'edit' && !active && (
+        <div className="p-3.5 bg-stone-100 border border-stone-300 rounded-xl flex items-start gap-2.5 text-stone-800 text-xs">
+          <Info className="w-4 h-4 shrink-0 text-amber-800 mt-0.5" />
+          <div>
+            <p className="font-bold text-stone-900">Storefront Inactive — Ready to Reuse</p>
+            <p className="text-[11px] text-stone-600 mt-0.5">
+              This dish is currently hidden from customers (e.g. after a festival collection ended). You can re-list it anytime by choosing an upcoming Festival Event or switching Menu Category to any regular category, setting outlet stock, and enabling Storefront Active.
+            </p>
           </div>
         </div>
       )}
@@ -747,7 +770,17 @@ export const OwnerProductFormPage: React.FC<OwnerProductFormPageProps> = ({
                   </label>
                   <select
                     value={category}
-                    onChange={(e) => setCategory(e.target.value)}
+                    onChange={(e) => {
+                      const nextCat = e.target.value;
+                      setCategory(nextCat);
+                      const isUtsavCat = nextCat === 'utsav_specials' || nextCat === 'utsav-specials';
+                      if (isUtsavCat) {
+                        setFestiveProduct(true);
+                      } else if (!festiveEventId) {
+                        setFestiveProduct(false);
+                        setAvailabilityMode('normal');
+                      }
+                    }}
                     className="w-full px-3.5 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-900 font-medium focus:outline-none focus:border-orange-500 focus:bg-white"
                   >
                     {categories.map((cat) => (
@@ -1210,11 +1243,19 @@ export const OwnerProductFormPage: React.FC<OwnerProductFormPageProps> = ({
                     className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-900 font-medium focus:outline-none focus:border-amber-700 focus:bg-white cursor-pointer"
                   >
                     <option value="">None (Standard Year-Round Menu Dish)</option>
-                    {availableFestiveEvents.map((fe) => (
-                      <option key={fe.id} value={fe.id}>
-                        🎉 {fe.name} — Festival Date: {fe.festivalDate} ({fe.status.toUpperCase()})
-                      </option>
-                    ))}
+                    {availableFestiveEvents.map((fe) => {
+                      const isEnded = fe.status === 'completed' || isFestiveEventExpired(fe);
+                      const statusLabel = isEnded ? 'COMPLETED / ENDED' : fe.status.toUpperCase();
+                      return (
+                        <option
+                          key={fe.id}
+                          value={fe.id}
+                          disabled={isEnded && festiveEventId !== fe.id}
+                        >
+                          {fe.name} — Festival Date: {fe.festivalDate} ({statusLabel})
+                        </option>
+                      );
+                    })}
                   </select>
                   {!festiveEventId && (
                     <p className="text-[10px] text-stone-500 mt-1 leading-relaxed">

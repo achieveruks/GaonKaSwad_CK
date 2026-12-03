@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { FilterState } from '../types';
 import { useProducts } from '../context/ProductContext';
+import { isUtsavSpecialProduct } from '../lib/festiveUtils';
 import { RotateCcw, SlidersHorizontal, Check, Sparkles } from 'lucide-react';
 
 interface FilterSidebarProps {
@@ -25,11 +26,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
       const isUtsavCat = cat.slug === 'utsav_specials' || cat.slug === 'utsav-specials';
       counts[cat.slug] = outletProducts.filter((p) =>
         isUtsavCat
-          ? p.category === 'utsav_specials' ||
-            p.category === 'utsav-specials' ||
-            !!p.festiveProduct ||
-            p.availabilityMode === 'prebook_only' ||
-            !!p.festiveEventId
+          ? isUtsavSpecialProduct(p)
           : p.category === cat.slug || p.category === cat.id
       ).length;
     }
@@ -147,6 +144,7 @@ export const FilterSidebar: React.FC<FilterSidebarProps> = ({
           {categories.map((cat) => {
             const count = categoryCounts[cat.slug] ?? 0;
             const isUtsav = cat.slug === 'utsav_specials' || cat.slug === 'utsav-specials';
+            if (isUtsav && count <= 0) return null;
             const isSelected = filters.category === cat.slug;
 
             return (

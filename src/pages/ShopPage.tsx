@@ -7,6 +7,7 @@ import { FilterSidebar } from '../components/FilterSidebar';
 import { FilterState, Product, FestiveEvent } from '../types';
 import { fetchActiveFestiveEventsForOutlet } from '../lib/supabaseService';
 import { syncClosedFestiveProducts } from '../lib/festiveService';
+import { isFestiveEventExpired, isUtsavSpecialProduct } from '../lib/festiveUtils';
 import {
   Search,
   SlidersHorizontal,
@@ -27,6 +28,7 @@ export const ShopPage: React.FC = () => {
   const { outletProducts, categories, refreshProducts } = useProducts();
   const { selectedLocation } = useLocation();
   const [festiveEvents, setFestiveEvents] = useState<FestiveEvent[]>([]);
+  const [festiveEventsLoaded, setFestiveEventsLoaded] = useState(false);
 
   // Extract route params if passed
   const initialCategory = currentRoute.path === '/shop' ? currentRoute.category || '' : '';
@@ -62,13 +64,20 @@ export const ShopPage: React.FC = () => {
     let active = true;
     fetchActiveFestiveEventsForOutlet(selectedLocation?.outletId).then((events) => {
       if (!active) return;
-      const list = events || [];
-      setFestiveEvents(list);
       const nowMs = Date.now();
-      const hasClosedActiveEvent = list.some(
-        (ev) => ev.status === 'active' && ev.bookingEndAt && new Date(ev.bookingEndAt).getTime() < nowMs
+      const rawList = events || [];
+      const liveList = rawList.filter(
+        (ev) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs)
       );
-      if (hasClosedActiveEvent) {
+      setFestiveEvents(liveList);
+      setFestiveEventsLoaded(true);
+      const needsSync = rawList.some(
+        (ev) =>
+          ev.status === 'active' &&
+          (isFestiveEventExpired(ev, nowMs) ||
+            (ev.bookingEndAt && new Date(ev.bookingEndAt).getTime() < nowMs))
+      );
+      if (needsSync) {
         syncClosedFestiveProducts().then((res) => {
           if (active && res.updatedCount > 0) {
             refreshProducts({ skipReviews: true });
@@ -134,13 +143,11 @@ export const ShopPage: React.FC = () => {
       if (filters.category) {
         const isUtsavFilter = filters.category === 'utsav_specials' || filters.category === 'utsav-specials';
         if (isUtsavFilter) {
-          const isUtsavItem =
-            product.category === 'utsav_specials' ||
-            product.category === 'utsav-specials' ||
-            !!product.festiveProduct ||
-            product.availabilityMode === 'prebook_only' ||
-            !!product.festiveEventId;
-          if (!isUtsavItem) return false;
+          if (festiveEventsLoaded && festiveEvents.length === 0) return false;
+          if (!isUtsavSpecialProduct(product)) return false;
+          if (product.festiveEventId && festiveEventsLoaded && !festiveEventById.has(String(product.festiveEventId))) {
+            return false;
+          }
         } else {
           const catObj = categories.find(
             (c) => c.slug === filters.category || c.id === filters.category
@@ -182,25 +189,26 @@ export const ShopPage: React.FC = () => {
           return (b.bestseller ? 2 : 0) + (Number(b.rating) || 0) - ((a.bestseller ? 2 : 0) + (Number(a.rating) || 0));
       }
     });
-  }, [filters, outletProducts, categories]);
+  }, [filters, outletProducts, categories, festiveEventsLoaded, festiveEvents.length, festiveEventById]);
 
   // Dynamic category counts map based on outlet products
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const cat of categories) {
       const isUtsavCat = cat.slug === 'utsav_specials' || cat.slug === 'utsav-specials';
+      if (isUtsavCat && festiveEventsLoaded && festiveEvents.length === 0) {
+        counts[cat.slug] = 0;
+        continue;
+      }
       counts[cat.slug] = outletProducts.filter((p) =>
         isUtsavCat
-          ? p.category === 'utsav_specials' ||
-            p.category === 'utsav-specials' ||
-            !!p.festiveProduct ||
-            p.availabilityMode === 'prebook_only' ||
-            !!p.festiveEventId
+          ? isUtsavSpecialProduct(p) &&
+            (!p.festiveEventId || !festiveEventsLoaded || festiveEventById.has(String(p.festiveEventId)))
           : p.category === cat.slug || p.category === cat.id
       ).length;
     }
     return counts;
-  }, [outletProducts, categories]);
+  }, [outletProducts, categories, festiveEventsLoaded, festiveEvents.length, festiveEventById]);
 
   const activeCategoryObj = categories.find((c) => c.slug === filters.category);
 
@@ -249,7 +257,9 @@ export const ShopPage: React.FC = () => {
               {isUtsavCategory
                 ? (() => {
                     if (!activeHeroEvent) {
-                      return 'Handcrafted festival delicacies freshly prepared for celebratory delivery.';
+                      return festiveEventsLoaded && festiveEvents.length === 0
+                        ? 'No active festival collections are running at this kitchen right now.'
+                        : 'Handcrafted festival delicacies freshly prepared for celebratory delivery.';
                     }
                     const nowMs = Date.now();
                     const startMs = activeHeroEvent.bookingStartAt ? new Date(activeHeroEvent.bookingStartAt).getTime() : 0;
@@ -582,25 +592,49 @@ export const ShopPage: React.FC = () => {
             </div>
           ) : (
             /* Empty State */
-            <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center space-y-3 shadow-xs">
-              <div className="w-12 h-12 rounded-full bg-orange-50 text-orange-600 mx-auto flex items-center justify-center">
-                <Utensils className="w-6 h-6" />
+            isUtsavCategory && festiveEventsLoaded && festiveEvents.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-stone-200 p-8 sm:p-10 text-center space-y-4 shadow-2xs">
+                <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200/70 text-amber-800 mx-auto flex items-center justify-center">
+                  <Calendar className="w-6 h-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3 className="font-bold text-base text-stone-900">
+                    No Active Utsav Specials Right Now
+                  </h3>
+                  <p className="text-xs text-stone-500 max-w-md mx-auto leading-relaxed">
+                    Recent festival collections at this kitchen have concluded. Check back ahead of upcoming festivals or explore our everyday menu.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-5 py-2 bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Utensils className="w-3.5 h-3.5" />
+                  <span>Explore Full Menu</span>
+                </button>
               </div>
-              <h3 className="font-bold text-base text-gray-900">
-                No delicacies found matching your criteria
-              </h3>
-              <p className="text-xs text-gray-500 max-w-sm mx-auto">
-                Try widening your price range or clearing active dietary filters to see our full authentic menu.
-              </p>
-              <button
-                type="button"
-                onClick={handleResetFilters}
-                className="px-5 py-2 bg-gray-900 hover:bg-black text-white text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 shadow-xs"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset All Filters</span>
-              </button>
-            </div>
+            ) : (
+              <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center space-y-3 shadow-xs">
+                <div className="w-12 h-12 rounded-full bg-orange-50 text-orange-600 mx-auto flex items-center justify-center">
+                  <Utensils className="w-6 h-6" />
+                </div>
+                <h3 className="font-bold text-base text-gray-900">
+                  No delicacies found matching your criteria
+                </h3>
+                <p className="text-xs text-gray-500 max-w-sm mx-auto">
+                  Try widening your price range or clearing active dietary filters to see our full authentic menu.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-5 py-2 bg-gray-900 hover:bg-black text-white text-xs font-semibold rounded-xl transition-colors inline-flex items-center gap-1.5 shadow-xs"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset All Filters</span>
+                </button>
+              </div>
+            )
           )}
         </div>
       </div>

@@ -1,6 +1,7 @@
 import { supabase, isSupabaseConfigured } from './supabase';
 import { Product, Outlet, OutletAbout, DeliveryZone, Order, OrderItem, CleanOrderItem, Category, DashboardStats, Profile, UserRole, Customer, CustomerAddress, Coupon, CouponRedemption, CouponValidationResult, FestiveEvent, OrderPaymentTransaction, CheckoutFormData } from '../types';
 import { generateOTP, formatOtpString, hashOTP, isBetaMode } from './otpUtils';
+import { isFestiveEventExpired } from './festiveUtils';
 
 // ============================================================================
 // DATA MAPPERS (Database Snake_case <-> TypeScript CamelCase)
@@ -3719,7 +3720,11 @@ export async function fetchSupabaseFestiveEvents(outletId?: string, onlyActive =
       console.warn('fetchSupabaseFestiveEvents notice:', error.message);
       return [];
     }
-    const mapped = (data || []).map(mapDbFestiveEventToFestiveEvent);
+    let mapped = (data || []).map(mapDbFestiveEventToFestiveEvent);
+    if (onlyActive) {
+      const nowMs = Date.now();
+      mapped = mapped.filter((ev) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs));
+    }
     if (outletId) {
       const target = String(outletId).trim();
       return mapped.filter((ev) => Array.isArray(ev.outletIds) && ev.outletIds.includes(target));
@@ -3902,7 +3907,10 @@ export async function fetchActiveFestiveEventsForOutlet(outletId?: string): Prom
           ? data.events
           : null;
       if (data.success && rawEvents) {
-        return rawEvents.map(mapDbFestiveEventToFestiveEvent);
+        const nowMs = Date.now();
+        return rawEvents
+          .map(mapDbFestiveEventToFestiveEvent)
+          .filter((ev: FestiveEvent) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs));
       }
     }
   } catch {}

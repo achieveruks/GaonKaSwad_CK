@@ -164,13 +164,23 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   >(undefined);
 
   useEffect(() => {
-    if (customer) {
-      localStorage.setItem(STORAGE_KEY_CUSTOMER, JSON.stringify(customer));
-      setIsWelcomeDiscountEligible(!customer.welcomeDiscountUsed);
-    } else {
-      localStorage.removeItem(STORAGE_KEY_CUSTOMER);
-      setIsWelcomeDiscountEligible(true);
-    }
+    try {
+      if (customer) {
+        const minimalCustomer = {
+          id: customer.id,
+          phone: customer.phone,
+          fullName: customer.fullName,
+          ...(customer.email ? { email: customer.email } : {}),
+          welcomeDiscountUsed: !!customer.welcomeDiscountUsed,
+          marketingConsent: !!customer.marketingConsent,
+        };
+        localStorage.setItem(STORAGE_KEY_CUSTOMER, JSON.stringify(minimalCustomer));
+        setIsWelcomeDiscountEligible(!customer.welcomeDiscountUsed);
+      } else {
+        localStorage.removeItem(STORAGE_KEY_CUSTOMER);
+        setIsWelcomeDiscountEligible(true);
+      }
+    } catch {}
   }, [customer]);
 
   // Synchronize customer profile directly from database (mount, tab focus, or manual trigger)
@@ -922,11 +932,13 @@ export const CustomerProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setDefaultAddress(null);
     setSavedAddresses([]);
     setIsWelcomeDiscountEligible(true);
-    localStorage.removeItem(STORAGE_KEY_CUSTOMER);
     setStoredCustomerToken(null);
     try {
+      localStorage.removeItem(STORAGE_KEY_CUSTOMER);
       localStorage.removeItem('swadclick_cust_address_v1');
       localStorage.removeItem('swadclick_cust_all_addresses_v1');
+      localStorage.removeItem('swadclick_address_cache');
+      localStorage.removeItem('gaonkaswad_customer_v1');
     } catch {}
 
     // Clear server-side HttpOnly cookie session

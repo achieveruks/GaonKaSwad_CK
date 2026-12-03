@@ -14,6 +14,8 @@ import {
 } from '../lib/products';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { mapDbProductToProduct } from '../lib/supabaseService';
+import { syncClosedFestiveProducts } from '../lib/festiveService';
+import { isUtsavSpecialProduct } from '../lib/festiveUtils';
 import { useAuth } from './AuthContext';
 import { useLocation } from './LocationContext';
 import {
@@ -146,7 +148,17 @@ export const ProductProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   useEffect(() => {
-    fetchProductList();
+    let active = true;
+    fetchProductList().then(() => {
+      syncClosedFestiveProducts().then((res) => {
+        if (active && res.updatedCount > 0) {
+          fetchProductList(true, { skipReviews: true });
+        }
+      });
+    });
+    return () => {
+      active = false;
+    };
   }, [fetchProductList]);
 
   // Real-time synchronization for products & orders (egress-optimized: Realtime first + 3-min visible fallback)
@@ -288,12 +300,7 @@ export const ProductProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Dynamic Categories from Supabase DB with live item counts for selected outlet
   const categories = useMemo(() => {
-    const isUtsavProduct = (p: Product) =>
-      p.category === 'utsav_specials' ||
-      p.category === 'utsav-specials' ||
-      !!p.festiveProduct ||
-      p.availabilityMode === 'prebook_only' ||
-      !!p.festiveEventId;
+    const isUtsavProduct = (p: Product) => isUtsavSpecialProduct(p);
 
     // If dbCategories loaded from database, calculate counts
     if (dbCategories.length > 0) {

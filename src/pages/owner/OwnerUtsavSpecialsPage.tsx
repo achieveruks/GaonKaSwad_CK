@@ -11,7 +11,9 @@ import {
   updateFestiveEvent,
   deleteFestiveEvent,
   getFestiveProductionSummary,
+  syncClosedFestiveProducts,
 } from '../../lib/festiveService';
+import { isFestiveEventExpired } from '../../lib/festiveUtils';
 import { FestiveProductionWidget } from '../../components/owner/FestiveProductionWidget';
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
 import {
@@ -41,6 +43,7 @@ import {
   CalendarDays,
   IndianRupee,
   ShoppingBag,
+  Eye,
 } from 'lucide-react';
 
 const FESTIVE_IMAGE_PRESETS = [
@@ -80,6 +83,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
 
   // Modals
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [isViewOnlyModal, setIsViewOnlyModal] = useState(false);
   const [editingEvent, setEditingEvent] = useState<FestiveEvent | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -115,6 +119,10 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
+      const syncRes = await syncClosedFestiveProducts(true);
+      if (syncRes.updatedCount > 0) {
+        await refreshProducts({ skipReviews: true });
+      }
       const [allOutlets, allEvents] = await Promise.all([
         getOutlets(),
         getFestiveEvents(selectedOutletId === 'all' ? undefined : selectedOutletId, false, token || undefined),
@@ -130,7 +138,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [selectedOutletId, token]);
+  }, [selectedOutletId, token, refreshProducts]);
 
   useEffect(() => {
     loadData();
@@ -147,14 +155,26 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
     return Array.from(set);
   }, []);
 
+  const isEventCompleted = useCallback(
+    (ev: FestiveEvent): boolean => ev.status === 'completed' || isFestiveEventExpired(ev),
+    []
+  );
+
   // Filtered Events
   const filteredEvents = useMemo(() => {
     return events.filter((ev) => {
       if (selectedOutletId !== 'all' && !getEventOutletIds(ev).includes(selectedOutletId)) {
         return false;
       }
-      if (statusFilter !== 'all' && ev.status !== statusFilter) {
-        return false;
+      if (statusFilter !== 'all') {
+        const completed = isEventCompleted(ev);
+        if (statusFilter === 'completed') {
+          if (!completed) return false;
+        } else if (statusFilter === 'active') {
+          if (ev.status !== 'active' || completed) return false;
+        } else if (ev.status !== statusFilter || completed) {
+          return false;
+        }
       }
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
@@ -165,21 +185,34 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
       }
       return true;
     });
-  }, [events, selectedOutletId, statusFilter, searchQuery, getEventOutletIds]);
+  }, [events, selectedOutletId, statusFilter, searchQuery, getEventOutletIds, isEventCompleted]);
+
+  const activeOrUpcomingEvents = useMemo(
+    () => filteredEvents.filter((ev) => !isEventCompleted(ev)),
+    [filteredEvents, isEventCompleted]
+  );
+
+  const completedEvents = useMemo(
+    () => filteredEvents.filter((ev) => isEventCompleted(ev)),
+    [filteredEvents, isEventCompleted]
+  );
 
   // Statistics
   const stats = useMemo(() => {
     const totalCollections = events.length;
-    const now = new Date();
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
     const activeBookingWindows = events.filter((ev) => {
-      if (ev.status !== 'active') return false;
+      if (ev.status !== 'active' || isFestiveEventExpired(ev, nowMs)) return false;
       const start = new Date(ev.bookingStartAt);
       const end = new Date(ev.bookingEndAt);
       return now >= start && now <= end;
     }).length;
 
-    // Count festive products assigned across allProducts
-    const festiveProductsCount = allProducts.filter((p) => p.festiveProduct || p.festiveEventId).length;
+    // Count active festive products assigned across allProducts
+    const festiveProductsCount = allProducts.filter(
+      (p) => p.active !== false && (p.festiveProduct || p.festiveEventId)
+    ).length;
 
     return {
       totalCollections,
@@ -190,6 +223,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
 
   // Open Create Modal
   const handleOpenCreateModal = () => {
+    setIsViewOnlyModal(false);
     setEditingEvent(null);
     const defaultOutletIds =
       selectedOutletId !== 'all'
@@ -219,8 +253,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
     setIsFormModalOpen(true);
   };
 
-  // Open Edit Modal
-  const handleOpenEditModal = (event: FestiveEvent) => {
+  const populateModalFromEvent = (event: FestiveEvent) => {
     setEditingEvent(event);
     setFormOutletIds(getEventOutletIds(event));
     setFormName(event.name);
@@ -230,13 +263,31 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
     setFormFestivalDate(event.festivalDate ? event.festivalDate.split('T')[0] : '');
     setFormBookingStartAt(event.bookingStartAt ? event.bookingStartAt.slice(0, 16) : '');
     setFormBookingEndAt(event.bookingEndAt ? event.bookingEndAt.slice(0, 16) : '');
-    setFormStatus(event.status);
+    setFormStatus(isEventCompleted(event) ? 'completed' : event.status);
     setFormError(null);
+  };
+
+  // Open View-Only Modal (for completed festivals)
+  const handleOpenViewModal = (event: FestiveEvent) => {
+    populateModalFromEvent(event);
+    setIsViewOnlyModal(true);
+    setIsFormModalOpen(true);
+  };
+
+  // Open Edit Modal
+  const handleOpenEditModal = (event: FestiveEvent) => {
+    if (isEventCompleted(event)) {
+      handleOpenViewModal(event);
+      return;
+    }
+    populateModalFromEvent(event);
+    setIsViewOnlyModal(false);
     setIsFormModalOpen(true);
   };
 
   // Name to slug helper
   const handleNameChange = (val: string) => {
+    if (isViewOnlyModal) return;
     setFormName(val);
     if (!editingEvent) {
       const generated = val
@@ -250,6 +301,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
   // Save Event (Create or Update)
   const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isViewOnlyModal) return;
     setFormError(null);
 
     if (!formName.trim()) {
@@ -273,6 +325,13 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
     const endDate = new Date(formBookingEndAt);
     if (endDate <= startDate) {
       setFormError('Pre-booking closing date must be later than the booking start date.');
+      return;
+    }
+
+    if (formStatus === 'active' && isFestiveEventExpired({ festivalDate: formFestivalDate })) {
+      setFormError(
+        'Cannot mark a festival collection as Active when its festival date has already passed. Update the Festival Delivery Date to today or a future date first.'
+      );
       return;
     }
 
@@ -313,6 +372,13 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
   // Toggle Active / Inactive
   const handleToggleStatus = async (event: FestiveEvent) => {
     const nextStatus: 'active' | 'inactive' = event.status === 'active' ? 'inactive' : 'active';
+    if (nextStatus === 'active' && isFestiveEventExpired(event)) {
+      setNotification({
+        type: 'error',
+        text: `"${event.name}" ended on ${formatDate(event.festivalDate)}. Edit the Festival Delivery Date to today or a future date before reactivating.`,
+      });
+      return;
+    }
     try {
       const updated = await updateFestiveEvent(event.id, { status: nextStatus }, token || undefined);
       setEvents((prev) => prev.map((ev) => (ev.id === updated.id ? updated : ev)));
@@ -441,11 +507,12 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
   };
 
   const getBookingWindowStatus = (ev: FestiveEvent) => {
-    const now = new Date();
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
     const start = new Date(ev.bookingStartAt);
     const end = new Date(ev.bookingEndAt);
 
-    if (ev.status === 'completed') {
+    if (ev.status === 'completed' || isFestiveEventExpired(ev, nowMs)) {
       return { label: 'Completed', color: 'bg-stone-100 text-stone-600 border-stone-200' };
     }
     if (ev.status === 'inactive') {
@@ -654,10 +721,10 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Inline Real-Time Production Planning Widget */}
-        {!isLoading && filteredEvents.length > 0 && (
+        {/* Inline Real-Time Production Planning Widget (Active & Upcoming Only) */}
+        {!isLoading && activeOrUpcomingEvents.length > 0 && (
           <FestiveProductionWidget
-            events={filteredEvents}
+            events={activeOrUpcomingEvents}
             outlets={outlets}
             token={token}
             lockedOutletId={selectedOutletId !== 'all' ? selectedOutletId : undefined}
@@ -699,165 +766,270 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {filteredEvents.map((ev) => {
-              const windowStatus = getBookingWindowStatus(ev);
-              const eventProducts = allProducts.filter((p) => p.festiveEventId === ev.id);
+          <div className="space-y-6">
+            {/* Active & Upcoming Festival Cards Grid */}
+            {activeOrUpcomingEvents.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {activeOrUpcomingEvents.map((ev) => {
+                  const windowStatus = getBookingWindowStatus(ev);
+                  const eventProducts = allProducts.filter((p) => p.festiveEventId === ev.id);
 
-              return (
-                <div
-                  key={ev.id}
-                  className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-2xs hover:shadow-md transition-shadow flex flex-col"
-                >
-                  {/* Banner Header Image */}
-                  <div className="relative h-40 bg-stone-100 overflow-hidden">
-                    <img
-                      src={ev.bannerImage || FESTIVE_IMAGE_PRESETS[0].url}
-                      alt={ev.name}
-                      className="w-full h-full object-cover"
-                      referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).src = FESTIVE_IMAGE_PRESETS[0].url;
-                      }}
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-stone-950/80 via-stone-950/20 to-transparent" />
+                  return (
+                    <div
+                      key={ev.id}
+                      className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-2xs hover:shadow-md transition-shadow flex flex-col"
+                    >
+                      {/* Banner Header Image */}
+                      <div className="relative h-40 bg-stone-100 overflow-hidden">
+                        <img
+                          src={ev.bannerImage || FESTIVE_IMAGE_PRESETS[0].url}
+                          alt={ev.name}
+                          className="w-full h-full object-cover"
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            (e.target as HTMLImageElement).src = FESTIVE_IMAGE_PRESETS[0].url;
+                          }}
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-stone-950/80 via-stone-950/20 to-transparent" />
 
-                    {/* Window Status Badge */}
-                    <div className="absolute top-3 left-3">
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shadow-xs backdrop-blur-md ${windowStatus.color}`}
-                      >
-                        {windowStatus.label}
-                      </span>
-                    </div>
-
-                    {/* Outlet Tag */}
-                    <div className="absolute top-3 right-3 max-w-[55%]">
-                      {(() => {
-                        const evOutlets = getEventOutletIds(ev);
-                        const label =
-                          evOutlets.length === 0
-                            ? 'No Outlets'
-                            : evOutlets.length === 1
-                              ? getOutletName(evOutlets[0])
-                              : `${getOutletName(evOutlets[0])} +${evOutlets.length - 1}`;
-                        const tooltip = evOutlets.map((id) => getOutletName(id)).join(', ');
-                        return (
+                        {/* Window Status Badge */}
+                        <div className="absolute top-3 left-3">
                           <span
-                            title={tooltip}
-                            className="text-[10px] font-semibold bg-stone-900/80 text-stone-200 px-2 py-0.5 rounded-md backdrop-blur-md flex items-center gap-1 border border-stone-700/60"
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shadow-xs backdrop-blur-md ${windowStatus.color}`}
                           >
-                            <Store className="w-3 h-3 text-amber-400 shrink-0" />
-                            <span className="truncate">{label}</span>
-                          </span>
-                        );
-                      })()}
-                    </div>
-
-                    {/* Festival Name & Date at Bottom of Banner */}
-                    <div className="absolute bottom-3 left-3 right-3 text-white">
-                      <h4 className="text-base font-extrabold tracking-tight font-heading drop-shadow-xs line-clamp-1">
-                        {ev.name}
-                      </h4>
-                      <div className="flex items-center gap-1.5 text-[11px] text-amber-200/90 font-medium mt-0.5">
-                        <Calendar className="w-3 h-3 text-amber-300" />
-                        <span>Festival Date: {formatDate(ev.festivalDate)}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Body Details */}
-                  <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
-                    <div>
-                      {ev.description && (
-                        <p className="text-xs text-stone-600 line-clamp-2 leading-relaxed">
-                          {ev.description}
-                        </p>
-                      )}
-
-                      {/* Pre-Booking Timing Details */}
-                      <div className="mt-3 bg-stone-50 border border-stone-200/80 rounded-xl p-2.5 space-y-1.5 text-[11px]">
-                        <div className="flex items-center justify-between text-stone-600">
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3 h-3 text-stone-400" />
-                            <span>Booking Starts:</span>
-                          </span>
-                          <span className="font-semibold text-stone-800">
-                            {formatDateTime(ev.bookingStartAt)}
+                            {windowStatus.label}
                           </span>
                         </div>
-                        <div className="flex items-center justify-between text-stone-600">
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3 h-3 text-rose-500" />
-                            <span>Booking Deadline:</span>
-                          </span>
-                          <span className="font-semibold text-rose-700">
-                            {formatDateTime(ev.bookingEndAt)}
-                          </span>
+
+                        {/* Outlet Tag */}
+                        <div className="absolute top-3 right-3 max-w-[55%]">
+                          {(() => {
+                            const evOutlets = getEventOutletIds(ev);
+                            const label =
+                              evOutlets.length === 0
+                                ? 'No Outlets'
+                                : evOutlets.length === 1
+                                  ? getOutletName(evOutlets[0])
+                                  : `${getOutletName(evOutlets[0])} +${evOutlets.length - 1}`;
+                            const tooltip = evOutlets.map((id) => getOutletName(id)).join(', ');
+                            return (
+                              <span
+                                title={tooltip}
+                                className="text-[10px] font-semibold bg-stone-900/80 text-stone-200 px-2 py-0.5 rounded-md backdrop-blur-md flex items-center gap-1 border border-stone-700/60"
+                              >
+                                <Store className="w-3 h-3 text-amber-400 shrink-0" />
+                                <span className="truncate">{label}</span>
+                              </span>
+                            );
+                          })()}
+                        </div>
+
+                        {/* Festival Name & Date at Bottom of Banner */}
+                        <div className="absolute bottom-3 left-3 right-3 text-white">
+                          <h4 className="text-base font-extrabold tracking-tight font-heading drop-shadow-xs line-clamp-1">
+                            {ev.name}
+                          </h4>
+                          <div className="flex items-center gap-1.5 text-[11px] text-amber-200/90 font-medium mt-0.5">
+                            <Calendar className="w-3 h-3 text-amber-300" />
+                            <span>Festival Date: {formatDate(ev.festivalDate)}</span>
+                          </div>
                         </div>
                       </div>
 
-                      {/* Associated Products Pill */}
-                      <div className="mt-3 flex items-center justify-between text-[11px] text-stone-600">
-                        <span className="flex items-center gap-1">
-                          <UtensilsCrossed className="w-3.5 h-3.5 text-stone-500" />
-                          <span>Assigned Festive Dishes:</span>
-                        </span>
-                        <span className="font-bold text-stone-900 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
-                          {eventProducts.length} dishes
-                        </span>
+                      {/* Body Details */}
+                      <div className="p-4 space-y-3 flex-1 flex flex-col justify-between">
+                        <div>
+                          {ev.description && (
+                            <p className="text-xs text-stone-600 line-clamp-2 leading-relaxed">
+                              {ev.description}
+                            </p>
+                          )}
+
+                          {/* Pre-Booking Timing Details */}
+                          <div className="mt-3 bg-stone-50 border border-stone-200/80 rounded-xl p-2.5 space-y-1.5 text-[11px]">
+                            <div className="flex items-center justify-between text-stone-600">
+                              <span className="flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-stone-400" />
+                                <span>Booking Starts:</span>
+                              </span>
+                              <span className="font-semibold text-stone-800">
+                                {formatDateTime(ev.bookingStartAt)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between text-stone-600">
+                              <span className="flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-rose-500" />
+                                <span>Booking Deadline:</span>
+                              </span>
+                              <span className="font-semibold text-rose-700">
+                                {formatDateTime(ev.bookingEndAt)}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Associated Products Pill */}
+                          <div className="mt-3 flex items-center justify-between text-[11px] text-stone-600">
+                            <span className="flex items-center gap-1">
+                              <UtensilsCrossed className="w-3.5 h-3.5 text-stone-500" />
+                              <span>Assigned Festive Dishes:</span>
+                            </span>
+                            <span className="font-bold text-stone-900 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
+                              {eventProducts.length} dishes
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Actions Toolbar */}
+                        <div className="pt-3 border-t border-stone-100 flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSummary(ev)}
+                              className="flex items-center gap-1 px-2.5 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-800 text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
+                              title="View kitchen production planning sheet"
+                            >
+                              <Printer className="w-3 h-3 text-amber-700" />
+                              <span>Production Sheet</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleToggleStatus(ev)}
+                              className={`px-2 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                ev.status === 'active'
+                                  ? 'text-stone-700 bg-stone-50 hover:bg-stone-100 border-stone-200'
+                                  : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                              }`}
+                            >
+                              {ev.status === 'active' ? 'Deactivate' : 'Activate'}
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditModal(ev)}
+                              className="p-1.5 hover:bg-stone-100 text-stone-600 rounded-lg cursor-pointer transition-colors"
+                              title="Edit festival collection"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEvent(ev)}
+                              className="p-1.5 hover:bg-rose-50 text-rose-600 rounded-lg cursor-pointer transition-colors"
+                              title="Delete collection"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     </div>
+                  );
+                })}
+              </div>
+            )}
 
-                    {/* Actions Toolbar */}
-                    <div className="pt-3 border-t border-stone-100 flex items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenSummary(ev)}
-                          className="flex items-center gap-1 px-2.5 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-800 text-[11px] font-bold rounded-lg transition-colors cursor-pointer"
-                          title="View kitchen production planning sheet"
-                        >
-                          <Printer className="w-3 h-3 text-amber-700" />
-                          <span>Production Sheet</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleToggleStatus(ev)}
-                          className={`px-2 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors cursor-pointer ${
-                            ev.status === 'active'
-                              ? 'text-stone-700 bg-stone-50 hover:bg-stone-100 border-stone-200'
-                              : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
-                          }`}
-                        >
-                          {ev.status === 'active' ? 'Deactivate' : 'Activate'}
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEditModal(ev)}
-                          className="p-1.5 hover:bg-stone-100 text-stone-600 rounded-lg cursor-pointer transition-colors"
-                          title="Edit festival collection"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteEvent(ev)}
-                          className="p-1.5 hover:bg-rose-50 text-rose-600 rounded-lg cursor-pointer transition-colors"
-                          title="Delete collection"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
+            {/* Minimal Compact Rows for Completed Festivals */}
+            {completedEvents.length > 0 && (
+              <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-2xs">
+                <div className="px-4 py-2.5 bg-stone-50/90 border-b border-stone-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-stone-500 shrink-0" />
+                    <h3 className="text-xs font-bold text-stone-800 uppercase tracking-wider">
+                      Completed Festivals
+                    </h3>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-stone-200/80 text-stone-700">
+                      {completedEvents.length}
+                    </span>
                   </div>
+                  <span className="text-[11px] text-stone-500 hidden sm:inline">
+                    Read-only archive — create a new collection for future years
+                  </span>
                 </div>
-              );
-            })}
+
+                <div className="divide-y divide-stone-100">
+                  {completedEvents.map((ev) => {
+                    const evOutlets = getEventOutletIds(ev);
+                    const outletLabel =
+                      evOutlets.length === 0
+                        ? 'No Outlets'
+                        : evOutlets.length === 1
+                          ? getOutletName(evOutlets[0])
+                          : `${getOutletName(evOutlets[0])} +${evOutlets.length - 1}`;
+                    const outletTooltip = evOutlets.map((id) => getOutletName(id)).join(', ');
+
+                    return (
+                      <div
+                        key={ev.id}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-stone-50/70 transition-colors"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <img
+                            src={ev.bannerImage || FESTIVE_IMAGE_PRESETS[0].url}
+                            alt={ev.name}
+                            className="w-9 h-9 rounded-lg object-cover border border-stone-200 shrink-0 grayscale-[20%]"
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              (e.target as HTMLImageElement).src = FESTIVE_IMAGE_PRESETS[0].url;
+                            }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="text-xs font-bold text-stone-900 truncate">
+                                {ev.name}
+                              </h4>
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200 shrink-0">
+                                Completed
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-stone-500 mt-0.5">
+                              <span className="inline-flex items-center gap-1">
+                                <Calendar className="w-3 h-3 text-stone-400" />
+                                <span>{formatDate(ev.festivalDate)}</span>
+                              </span>
+                              <span className="inline-flex items-center gap-1 truncate" title={outletTooltip}>
+                                <Store className="w-3 h-3 text-stone-400 shrink-0" />
+                                <span className="truncate">{outletLabel}</span>
+                              </span>
+                              <span className="hidden md:inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-stone-400" />
+                                <span>
+                                  {formatDate(ev.bookingStartAt)} – {formatDate(ev.bookingEndAt)}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSummary(ev)}
+                            className="flex items-center gap-1 px-2.5 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer"
+                            title="View production sheet"
+                          >
+                            <Printer className="w-3 h-3 text-amber-700" />
+                            <span className="hidden sm:inline">Production Sheet</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenViewModal(ev)}
+                            className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg cursor-pointer transition-colors"
+                            title="View festival details"
+                            aria-label={`View ${ev.name}`}
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -894,7 +1066,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* CREATE / EDIT MODAL */}
+      {/* CREATE / EDIT / VIEW MODAL */}
       {isFormModalOpen && (
         <div className="fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl border border-stone-200 shadow-xl max-w-xl w-full my-8 overflow-hidden animate-in fade-in zoom-in-95">
@@ -902,21 +1074,38 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
             <div className="p-4 sm:p-5 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-amber-100 border border-amber-200 flex items-center justify-center text-amber-800">
-                  <Sparkles className="w-4 h-4" />
+                  {isViewOnlyModal ? <Eye className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-stone-900">
-                    {editingEvent ? 'Edit Festival Collection' : 'Create Festival Collection'}
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-sm text-stone-900">
+                      {isViewOnlyModal
+                        ? 'View Festival Collection'
+                        : editingEvent
+                          ? 'Edit Festival Collection'
+                          : 'Create Festival Collection'}
+                    </h3>
+                    {isViewOnlyModal && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-stone-200/80 text-stone-700">
+                        Read-Only Archive
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[11px] text-stone-500">
-                    Configure pre-booking window dates and festival delivery details
+                    {isViewOnlyModal
+                      ? 'Completed festival details are locked and cannot be edited.'
+                      : 'Configure pre-booking window dates and festival delivery details'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setIsFormModalOpen(false)}
-                className="p-1.5 text-stone-400 hover:text-stone-600 rounded-lg"
+                onClick={() => {
+                  setIsFormModalOpen(false);
+                  setIsViewOnlyModal(false);
+                }}
+                className="p-1.5 text-stone-400 hover:text-stone-600 rounded-lg cursor-pointer"
+                aria-label="Close"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -924,7 +1113,7 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
 
             {/* Modal Form */}
             <form onSubmit={handleSubmitForm} className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
-              {formError && (
+              {!isViewOnlyModal && formError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                   <span>{formError}</span>
@@ -940,19 +1129,21 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                       ({formOutletIds.length} of {outlets.length} selected)
                     </span>
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (formOutletIds.length === outlets.length) {
-                        setFormOutletIds([]);
-                      } else {
-                        setFormOutletIds(outlets.map((o) => o.id));
-                      }
-                    }}
-                    className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 underline underline-offset-2 cursor-pointer"
-                  >
-                    {formOutletIds.length === outlets.length ? 'Clear All' : 'Select All Outlets'}
-                  </button>
+                  {!isViewOnlyModal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (formOutletIds.length === outlets.length) {
+                          setFormOutletIds([]);
+                        } else {
+                          setFormOutletIds(outlets.map((o) => o.id));
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 underline underline-offset-2 cursor-pointer"
+                    >
+                      {formOutletIds.length === outlets.length ? 'Clear All' : 'Select All Outlets'}
+                    </button>
+                  )}
                 </div>
                 <div className="max-h-40 overflow-y-auto border border-stone-200 rounded-xl divide-y divide-stone-100 bg-stone-50/40">
                   {outlets.map((o) => {
@@ -960,21 +1151,23 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                     return (
                       <label
                         key={o.id}
-                        className={`flex items-start gap-2.5 px-3 py-2 cursor-pointer transition-colors ${
-                          checked ? 'bg-amber-50/80' : 'hover:bg-stone-50'
-                        }`}
+                        className={`flex items-start gap-2.5 px-3 py-2 transition-colors ${
+                          isViewOnlyModal ? 'cursor-default' : 'cursor-pointer'
+                        } ${checked ? 'bg-amber-50/80' : isViewOnlyModal ? '' : 'hover:bg-stone-50'}`}
                       >
                         <input
                           type="checkbox"
                           checked={checked}
+                          disabled={isViewOnlyModal}
                           onChange={(e) => {
+                            if (isViewOnlyModal) return;
                             if (e.target.checked) {
                               setFormOutletIds((prev) => Array.from(new Set([...prev, o.id])));
                             } else {
                               setFormOutletIds((prev) => prev.filter((id) => id !== o.id));
                             }
                           }}
-                          className="mt-0.5 w-3.5 h-3.5 rounded border-stone-300 text-amber-800 focus:ring-amber-700 cursor-pointer shrink-0"
+                          className="mt-0.5 w-3.5 h-3.5 rounded border-stone-300 text-amber-800 focus:ring-amber-700 shrink-0 disabled:opacity-75 disabled:cursor-default"
                         />
                         <div className="min-w-0 flex-1">
                           <div className="text-xs font-semibold text-stone-900 truncate">
@@ -1002,9 +1195,10 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                   <input
                     type="text"
                     value={formName}
+                    disabled={isViewOnlyModal}
                     onChange={(e) => handleNameChange(e.target.value)}
                     placeholder="e.g. Diwali Specials 2026"
-                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                     required
                   />
                 </div>
@@ -1016,9 +1210,10 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                   <input
                     type="text"
                     value={formSlug}
+                    disabled={isViewOnlyModal}
                     onChange={(e) => setFormSlug(e.target.value)}
                     placeholder="e.g. diwali-specials-2026"
-                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                   />
                 </div>
               </div>
@@ -1031,9 +1226,10 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                 <textarea
                   rows={2}
                   value={formDescription}
+                  disabled={isViewOnlyModal}
                   onChange={(e) => setFormDescription(e.target.value)}
                   placeholder="e.g. Celebrate Diwali with heirloom sweets, handi biryanis, and festive gift boxes..."
-                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 resize-none"
+                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 resize-none disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                 />
               </div>
 
@@ -1045,8 +1241,9 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                 <input
                   type="date"
                   value={formFestivalDate}
+                  disabled={isViewOnlyModal}
                   onChange={(e) => setFormFestivalDate(e.target.value)}
-                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                   required
                 />
               </div>
@@ -1060,8 +1257,9 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                   <input
                     type="datetime-local"
                     value={formBookingStartAt}
+                    disabled={isViewOnlyModal}
                     onChange={(e) => setFormBookingStartAt(e.target.value)}
-                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                     required
                   />
                   <p className="text-[10px] text-stone-400 mt-1">When pre-orders open to customers</p>
@@ -1074,8 +1272,9 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                   <input
                     type="datetime-local"
                     value={formBookingEndAt}
+                    disabled={isViewOnlyModal}
                     onChange={(e) => setFormBookingEndAt(e.target.value)}
-                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                    className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                     required
                   />
                   <p className="text-[10px] text-stone-400 mt-1">Order freeze deadline for kitchen prep</p>
@@ -1090,12 +1289,13 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                 <input
                   type="url"
                   value={formBannerImage}
+                  disabled={isViewOnlyModal}
                   onChange={(e) => setFormBannerImage(e.target.value)}
                   placeholder="https://..."
-                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800"
+                  className="w-full px-3 py-2 bg-white border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-none focus:border-amber-800 disabled:bg-stone-100 disabled:text-stone-600 disabled:cursor-default"
                 />
 
-                {/* Presets */}
+                {/* Preview & Presets */}
                 <div className="flex items-center gap-2 mt-2">
                   <div className="w-14 h-10 rounded-lg bg-stone-200 border border-stone-300 overflow-hidden shrink-0">
                     <img
@@ -1108,18 +1308,20 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                       }}
                     />
                   </div>
-                  <div className="flex flex-wrap gap-1">
-                    {FESTIVE_IMAGE_PRESETS.map((p) => (
-                      <button
-                        key={p.label}
-                        type="button"
-                        onClick={() => setFormBannerImage(p.url)}
-                        className="px-2 py-0.5 text-[10px] bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-md font-medium cursor-pointer"
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
+                  {!isViewOnlyModal && (
+                    <div className="flex flex-wrap gap-1">
+                      {FESTIVE_IMAGE_PRESETS.map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => setFormBannerImage(p.url)}
+                          className="px-2 py-0.5 text-[10px] bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-md font-medium cursor-pointer"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1128,40 +1330,72 @@ export const OwnerUtsavSpecialsPage: React.FC = () => {
                 <label className="block text-xs font-semibold text-stone-700 mb-1">
                   Status
                 </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['active', 'inactive', 'completed'] as const).map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setFormStatus(st)}
-                      className={`py-2 px-3 rounded-xl text-xs font-semibold border capitalize transition-colors cursor-pointer ${
-                        formStatus === st
-                          ? 'bg-amber-800 text-white border-amber-800 shadow-xs'
-                          : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
-                      }`}
-                    >
-                      {st}
-                    </button>
-                  ))}
-                </div>
+                {isViewOnlyModal ? (
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['active', 'inactive', 'completed'] as const).map((st) => (
+                      <div
+                        key={st}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border capitalize text-center ${
+                          formStatus === st
+                            ? 'bg-stone-700 text-white border-stone-700'
+                            : 'bg-stone-100 text-stone-400 border-stone-200'
+                        }`}
+                      >
+                        {st}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['active', 'inactive', 'completed'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setFormStatus(st)}
+                        className={`py-2 px-3 rounded-xl text-xs font-semibold border capitalize transition-colors cursor-pointer ${
+                          formStatus === st
+                            ? 'bg-amber-800 text-white border-amber-800 shadow-xs'
+                            : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              {/* Submit Buttons */}
+              {/* Footer Buttons */}
               <div className="pt-4 border-t border-stone-200 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsFormModalOpen(false)}
-                  className="px-4 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-4 py-2 bg-amber-800 hover:bg-amber-900 active:bg-amber-950 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {isSubmitting ? 'Saving...' : editingEvent ? 'Save Changes' : 'Create Collection'}
-                </button>
+                {isViewOnlyModal ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsFormModalOpen(false);
+                      setIsViewOnlyModal(false);
+                    }}
+                    className="px-4 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    Close
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setIsFormModalOpen(false)}
+                      className="px-4 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="px-4 py-2 bg-amber-800 hover:bg-amber-900 active:bg-amber-950 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isSubmitting ? 'Saving...' : editingEvent ? 'Save Changes' : 'Create Collection'}
+                    </button>
+                  </>
+                )}
               </div>
             </form>
           </div>

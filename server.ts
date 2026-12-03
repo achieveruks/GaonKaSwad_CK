@@ -25,6 +25,7 @@ import { generateOTP, formatOtpString, hashOTPSync, isBetaMode } from './src/lib
 import { APP_VERSION } from './src/version';
 import { generalApiLimiter, authLoginLimiter, otpRateLimiter } from './server/rateLimiter';
 import { calculateMixedCheckoutBreakdown, isPrebookItem } from './src/lib/mixedCheckoutCalc';
+import { getFestivalEndOfDayIstMs, isFestiveEventExpired } from './src/lib/festiveUtils';
 
 // Supabase Server Client
 const SUPABASE_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://ifthfunawntmqjupafxp.supabase.co';
@@ -6742,71 +6743,185 @@ function formatFestiveEventResponse(row: any) {
 let lastClosedFestiveSyncAt = 0;
 
 /**
- * Idempotently transitions prebook_only products linked to closed/completed festive events
- * into Normal Listing (availability_mode='normal', festive_event_id=null) with 0 portions (Sold Out),
- * preserving festive_product=true so dishes remain visible under Utsav Specials until reopened.
- * Safe to run repeatedly because already-converted ('normal') products are untouched.
+ * Idempotently syncs festive lifecycle transitions:
+ * Stage A: Auto-completes active festive events once 11:59:59 PM IST on festival_date has passed.
+ * Stage B: Deactivates (active=false), zeros outlet stock, and detaches (festive_event_id=null)
+ *          dishes tied to completed/expired festivals (plus legacy pre-fix unlinked Utsav dishes)
+ *          so they leave the storefront and can be reused for another festival or regular category.
+ * Stage C: For still-active festivals whose pre-booking deadline closed before festival day,
+ *          switches prebook_only dishes into Normal Listing (0 portions / Sold Out) while retaining
+ *          festive_event_id until the festival itself concludes.
  */
 async function syncClosedFestiveProductsToNormal(force = false): Promise<{
   updatedCount: number;
   updatedProductIds: string[];
+  completedEventIds: string[];
+  deactivatedProductIds: string[];
 }> {
   const nowMs = Date.now();
   if (!force && nowMs - lastClosedFestiveSyncAt < 15000) {
-    return { updatedCount: 0, updatedProductIds: [] };
+    return {
+      updatedCount: 0,
+      updatedProductIds: [],
+      completedEventIds: [],
+      deactivatedProductIds: [],
+    };
   }
   lastClosedFestiveSyncAt = nowMs;
 
   const updatedProductIds: string[] = [];
+  const completedEventIds: string[] = [];
+  const deactivatedProductIds: string[] = [];
   const nowIso = new Date(nowMs).toISOString();
+
+  const zeroOutlets = (outlets: any) =>
+    Array.isArray(outlets)
+      ? outlets.map((o: any) => ({
+          ...o,
+          inStock: false,
+          portionsLeft: 0,
+        }))
+      : [];
 
   try {
     const { data: evRows, error: evErr } = await serverSupabase
       .from('festive_events')
-      .select('id, status, booking_end_at');
+      .select('id, status, festival_date, booking_end_at, outlet_ids');
 
     if (evErr) {
       console.warn('syncClosedFestiveProductsToNormal festive_events query error:', evErr);
     }
 
     if (!evErr && Array.isArray(evRows)) {
-      const closedEventIds = evRows
-        .filter((ev: any) => {
-          if (ev.status === 'completed') return true;
-          if (ev.status === 'active' && ev.booking_end_at) {
-            const endTime = new Date(ev.booking_end_at).getTime();
-            return !isNaN(endTime) && endTime < nowMs;
+      // Stage A: Auto-complete active events past 11:59:59 PM IST of festival_date
+      const expiredActiveEvents = evRows.filter(
+        (ev: any) => ev.status === 'active' && isFestiveEventExpired(ev, nowMs)
+      );
+
+      for (const ev of expiredActiveEvents) {
+        const evId = String(ev.id);
+        const { error: evUpdErr } = await serverSupabase
+          .from('festive_events')
+          .update({
+            status: 'completed',
+            updated_at: nowIso,
+          })
+          .eq('id', evId)
+          .eq('status', 'active');
+
+        if (evUpdErr) {
+          console.warn('Auto-complete festive_event error:', evId, evUpdErr);
+        } else {
+          ev.status = 'completed';
+          completedEventIds.push(evId);
+          try {
+            productStorage.updateFestiveEvent(evId, { status: 'completed' });
+          } catch {}
+        }
+      }
+
+      const endedEvents = evRows.filter(
+        (ev: any) => ev.status === 'completed' || isFestiveEventExpired(ev, nowMs)
+      );
+      const endedEventIds = new Set(endedEvents.map((ev: any) => String(ev.id)));
+      const latestEndedIstMs = endedEvents.reduce((maxMs: number, ev: any) => {
+        const endMs = getFestivalEndOfDayIstMs(ev.festival_date);
+        return endMs !== null && endMs > maxMs ? endMs : maxMs;
+      }, 0);
+
+      // Stage B: Deactivate & detach dishes tied to completed/expired events (+ legacy pre-fix unlinked Utsav dishes)
+      const { data: allProdRows, error: allProdErr } = await serverSupabase
+        .from('products')
+        .select('id, category, outlets, active, availability_mode, festive_event_id, festive_product, updated_at');
+
+      if (allProdErr) {
+        console.warn('syncClosedFestiveProductsToNormal products query error:', allProdErr);
+      }
+
+      if (!allProdErr && Array.isArray(allProdRows)) {
+        for (const prod of allProdRows) {
+          const evId = prod.festive_event_id ? String(prod.festive_event_id) : null;
+          const isLinkedToEnded = Boolean(evId && endedEventIds.has(evId));
+
+          const isLegacyPreEndUnlinkedUtsav =
+            !evId &&
+            prod.active !== false &&
+            (prod.category === 'utsav_specials' || prod.category === 'utsav-specials') &&
+            prod.availability_mode === 'normal' &&
+            endedEvents.length > 0 &&
+            (() => {
+              const prodUpdatedMs = prod.updated_at ? new Date(prod.updated_at).getTime() : 0;
+              if (!prodUpdatedMs || Number.isNaN(prodUpdatedMs)) return false;
+              const allOutletsZero =
+                Array.isArray(prod.outlets) &&
+                prod.outlets.length > 0 &&
+                prod.outlets.every((o: any) => o.inStock === false && Number(o.portionsLeft ?? 0) === 0);
+              return allOutletsZero && prodUpdatedMs <= latestEndedIstMs;
+            })();
+
+          if (isLinkedToEnded || isLegacyPreEndUnlinkedUtsav) {
+            const nextOutlets = zeroOutlets(prod.outlets);
+            const { error: deactErr } = await serverSupabase
+              .from('products')
+              .update({
+                active: false,
+                availability_mode: 'normal',
+                festive_event_id: null,
+                max_booking_quantity: null,
+                outlets: nextOutlets,
+                updated_at: nowIso,
+              })
+              .eq('id', prod.id);
+
+            if (deactErr) {
+              console.warn('Post-festival dish deactivation error:', prod.id, deactErr);
+            } else {
+              deactivatedProductIds.push(String(prod.id));
+              updatedProductIds.push(String(prod.id));
+              try {
+                productStorage.updateProduct(prod.id, {
+                  active: false,
+                  availabilityMode: 'normal',
+                  festiveEventId: null,
+                  maxBookingQuantity: null,
+                  inStock: false,
+                  outlets: nextOutlets,
+                });
+              } catch {}
+            }
           }
-          return false;
+        }
+      }
+
+      // Stage C: Booking closed BEFORE festival date ends -> switch to Normal Listing (keep festive_event_id)
+      const closedBookingActiveIds = evRows
+        .filter((ev: any) => {
+          if (ev.status !== 'active' || isFestiveEventExpired(ev, nowMs)) return false;
+          if (!ev.booking_end_at) return false;
+          const endTime = new Date(ev.booking_end_at).getTime();
+          return !isNaN(endTime) && endTime < nowMs;
         })
         .map((ev: any) => String(ev.id));
 
-      if (closedEventIds.length > 0) {
+      if (closedBookingActiveIds.length > 0) {
         const { data: targetProds, error: prodErr } = await serverSupabase
           .from('products')
           .select('id, outlets, availability_mode, festive_event_id')
           .eq('availability_mode', 'prebook_only')
-          .in('festive_event_id', closedEventIds);
+          .in('festive_event_id', closedBookingActiveIds);
 
         if (prodErr) {
-          console.warn('syncClosedFestiveProductsToNormal products query error:', prodErr);
+          console.warn('syncClosedFestiveProductsToNormal prebook products query error:', prodErr);
         }
 
         if (!prodErr && Array.isArray(targetProds) && targetProds.length > 0) {
           for (const prod of targetProds) {
-            const nextOutlets = Array.isArray(prod.outlets)
-              ? prod.outlets.map((o: any) => ({
-                  ...o,
-                  inStock: false,
-                  portionsLeft: 0,
-                }))
-              : [];
+            const nextOutlets = zeroOutlets(prod.outlets);
 
             const { error: updErr } = await serverSupabase
               .from('products')
               .update({
                 availability_mode: 'normal',
-                festive_event_id: null,
                 festive_product: true,
                 max_booking_quantity: null,
                 outlets: nextOutlets,
@@ -6818,11 +6933,12 @@ async function syncClosedFestiveProductsToNormal(force = false): Promise<{
             if (updErr) {
               console.warn('syncClosedFestiveProductsToNormal product update error:', prod.id, updErr);
             } else {
-              updatedProductIds.push(String(prod.id));
+              if (!updatedProductIds.includes(String(prod.id))) {
+                updatedProductIds.push(String(prod.id));
+              }
               try {
                 productStorage.updateProduct(prod.id, {
                   availabilityMode: 'normal',
-                  festiveEventId: null,
                   festiveProduct: true,
                   maxBookingQuantity: null,
                   inStock: false,
@@ -6841,64 +6957,89 @@ async function syncClosedFestiveProductsToNormal(force = false): Promise<{
   // Also keep in-memory fallback storage consistent
   try {
     const localEvents = productStorage.getFestiveEvents();
-    const closedLocalIds = new Set(
+    for (const ev of localEvents as any[]) {
+      if (ev.status === 'active' && isFestiveEventExpired(ev, nowMs)) {
+        try {
+          productStorage.updateFestiveEvent(ev.id, { status: 'completed' });
+          ev.status = 'completed';
+          if (!completedEventIds.includes(String(ev.id))) {
+            completedEventIds.push(String(ev.id));
+          }
+        } catch {}
+      }
+    }
+
+    const endedLocalIds = new Set(
+      localEvents
+        .filter((ev: any) => ev.status === 'completed' || isFestiveEventExpired(ev, nowMs))
+        .map((ev: any) => String(ev.id))
+    );
+
+    const closedBookingLocalIds = new Set(
       localEvents
         .filter((ev: any) => {
-          if (ev.status === 'completed') return true;
-          if (ev.status === 'active' && ev.bookingEndAt) {
-            const endTime = new Date(ev.bookingEndAt).getTime();
-            return !isNaN(endTime) && endTime < nowMs;
-          }
-          return false;
+          if (ev.status !== 'active' || isFestiveEventExpired(ev, nowMs)) return false;
+          if (!ev.bookingEndAt) return false;
+          const endTime = new Date(ev.bookingEndAt).getTime();
+          return !isNaN(endTime) && endTime < nowMs;
         })
         .map((ev: any) => String(ev.id))
     );
 
-    if (closedLocalIds.size > 0) {
-      const localProds = productStorage.getAllProducts(true);
-      for (const prod of localProds) {
-        if (
-          prod.availabilityMode === 'prebook_only' &&
-          prod.festiveEventId &&
-          closedLocalIds.has(String(prod.festiveEventId))
-        ) {
-          const nextOutlets = Array.isArray(prod.outlets)
-            ? prod.outlets.map((o: any) => ({
-                ...o,
-                inStock: false,
-                portionsLeft: 0,
-              }))
-            : [];
-          productStorage.updateProduct(prod.id, {
-            availabilityMode: 'normal',
-            festiveEventId: null,
-            festiveProduct: true,
-            maxBookingQuantity: null,
-            inStock: false,
-            outlets: nextOutlets,
-          });
-          if (!updatedProductIds.includes(String(prod.id))) {
-            updatedProductIds.push(String(prod.id));
-          }
+    const localProds = productStorage.getAllProducts(true);
+    for (const prod of localProds) {
+      if (prod.festiveEventId && endedLocalIds.has(String(prod.festiveEventId))) {
+        const nextOutlets = zeroOutlets(prod.outlets);
+        productStorage.updateProduct(prod.id, {
+          active: false,
+          availabilityMode: 'normal',
+          festiveEventId: null,
+          maxBookingQuantity: null,
+          inStock: false,
+          outlets: nextOutlets,
+        });
+        if (!deactivatedProductIds.includes(String(prod.id))) {
+          deactivatedProductIds.push(String(prod.id));
+        }
+        if (!updatedProductIds.includes(String(prod.id))) {
+          updatedProductIds.push(String(prod.id));
+        }
+      } else if (
+        prod.availabilityMode === 'prebook_only' &&
+        prod.festiveEventId &&
+        closedBookingLocalIds.has(String(prod.festiveEventId))
+      ) {
+        const nextOutlets = zeroOutlets(prod.outlets);
+        productStorage.updateProduct(prod.id, {
+          availabilityMode: 'normal',
+          festiveProduct: true,
+          maxBookingQuantity: null,
+          inStock: false,
+          outlets: nextOutlets,
+        });
+        if (!updatedProductIds.includes(String(prod.id))) {
+          updatedProductIds.push(String(prod.id));
         }
       }
     }
   } catch {}
 
   return {
-    updatedCount: updatedProductIds.length,
+    updatedCount: updatedProductIds.length + completedEventIds.length,
     updatedProductIds,
+    completedEventIds,
+    deactivatedProductIds,
   };
 }
 
-// Festive Events: Idempotent sync for pre-book dishes whose event deadline has closed
+// Festive Events: Idempotent sync for post-festival completion & closed pre-book dishes
 app.post('/api/festive-events/sync-closed-products', async (_req, res) => {
   try {
     const result = await syncClosedFestiveProductsToNormal(true);
     return res.json({ success: true, ...result });
   } catch (err: any) {
     console.error('Sync closed festive products error:', err);
-    return res.status(500).json({ success: false, error: 'Failed to sync closed festive products' });
+    return res.status(500).json({ success: false, error: 'Failed to sync festive lifecycle' });
   }
 });
 
@@ -6908,6 +7049,7 @@ app.get('/api/festive-events', async (req, res) => {
     await syncClosedFestiveProductsToNormal();
     const outletId = req.query.outletId as string | undefined;
     const active = req.query.active === 'true' || req.query.status === 'active';
+    const nowMs = Date.now();
 
     let query = serverSupabase.from('festive_events').select('*').order('festival_date', { ascending: true });
     if (active) {
@@ -6917,11 +7059,17 @@ app.get('/api/festive-events', async (req, res) => {
     const { data, error } = await query;
     if (error) {
       console.warn('Fetch festive events fallback to storage:', error.message);
-      const stored = productStorage.getFestiveEvents(outletId, active);
+      let stored = productStorage.getFestiveEvents(outletId, active);
+      if (active) {
+        stored = stored.filter((ev: any) => !isFestiveEventExpired(ev, nowMs));
+      }
       return res.json({ success: true, festiveEvents: stored });
     }
 
     let formatted = (data || []).map(formatFestiveEventResponse);
+    if (active) {
+      formatted = formatted.filter((ev: any) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs));
+    }
     if (outletId) {
       const target = String(outletId).trim();
       formatted = formatted.filter(
@@ -6971,8 +7119,8 @@ app.get('/api/festive-events/overview', requireOwnerAuth, async (req: Authentica
       );
     }
 
-    const activeEvents = eventsList.filter((ev) => ev.status === 'active');
     const now = Date.now();
+    const activeEvents = eventsList.filter((ev) => ev.status === 'active' && !isFestiveEventExpired(ev, now));
     const activeBookingWindowsCount = activeEvents.filter((ev) => {
       const start = new Date(ev.bookingStartAt).getTime();
       const end = new Date(ev.bookingEndAt).getTime();
@@ -7190,6 +7338,18 @@ app.put('/api/festive-events/:id', requireOwnerAuth, async (req: AuthenticatedRe
           return res.status(403).json({ success: false, error: 'Forbidden. Managers can only tag outlets assigned to them.' });
         }
       }
+    }
+
+    const targetFestivalDate =
+      body.festivalDate !== undefined
+        ? body.festivalDate
+        : (existingRecord as any)?.festival_date ?? (existingRecord as any)?.festivalDate;
+    const targetStatus = body.status !== undefined ? body.status : (existingRecord as any)?.status;
+    if (targetStatus === 'active' && isFestiveEventExpired({ festivalDate: targetFestivalDate })) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot activate a festival whose delivery date has already passed. Update the Festival Delivery Date first.',
+      });
     }
 
     const now = new Date().toISOString();
@@ -8787,10 +8947,28 @@ export async function startServer() {
           timezone: 'Asia/Kolkata',
         }
       );
+      cronScheduler.schedule(
+        '1 0 * * *',
+        async () => {
+          try {
+            await syncClosedFestiveProductsToNormal(true);
+          } catch (festErr) {
+            console.error('[Utsav Specials] Error during midnight IST lifecycle sync:', festErr);
+          }
+        },
+        {
+          timezone: 'Asia/Kolkata',
+        }
+      );
     } catch (cronImportErr) {
       console.warn('[Swad Coins] node-cron not loaded (running in serverless or unbundled mode):', cronImportErr);
     }
   }
+
+  // Run one-time lifecycle reconciliation immediately on server startup
+  syncClosedFestiveProductsToNormal(true).catch((err) => {
+    console.warn('[Utsav Specials] Startup lifecycle sync notice:', err);
+  });
 
   const serverInstance = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gaon Ka Swad server running on http://localhost:${PORT}`);

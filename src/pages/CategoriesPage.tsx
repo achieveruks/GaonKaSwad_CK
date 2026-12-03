@@ -1,18 +1,43 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigation } from '../context/NavigationContext';
 import { useProducts } from '../context/ProductContext';
-import { CategoryCard } from '../components/CategoryCard';
-import { ProductCard } from '../components/ProductCard';
+import { useLocation } from '../context/LocationContext';
+import { FestiveEvent } from '../types';
+import { fetchActiveFestiveEventsForOutlet } from '../lib/supabaseService';
+import { isFestiveEventExpired, isUtsavSpecialProduct } from '../lib/festiveUtils';
 import {
   Soup,
   ArrowRight,
-  Flame,
-  Sparkles
 } from 'lucide-react';
 
 export const CategoriesPage: React.FC = () => {
   const { goToShop } = useNavigation();
   const { outletProducts, categories } = useProducts();
+  const { selectedLocation } = useLocation();
+  const [festiveEvents, setFestiveEvents] = useState<FestiveEvent[]>([]);
+  const [eventsLoaded, setEventsLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchActiveFestiveEventsForOutlet(selectedLocation?.outletId)
+      .then((list) => {
+        if (!active) return;
+        const nowMs = Date.now();
+        setFestiveEvents(
+          (list || []).filter((ev) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs))
+        );
+        setEventsLoaded(true);
+      })
+      .catch(() => {
+        if (active) {
+          setFestiveEvents([]);
+          setEventsLoaded(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedLocation?.outletId]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
@@ -35,9 +60,16 @@ export const CategoriesPage: React.FC = () => {
       {/* Categories Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
         {categories.map((category) => {
-          const categoryProducts = outletProducts.filter(
-            (p) => p.category === category.slug || p.category === category.id
+          const isUtsavCat =
+            category.slug === 'utsav_specials' || category.slug === 'utsav-specials';
+          const categoryProducts = outletProducts.filter((p) =>
+            isUtsavCat
+              ? isUtsavSpecialProduct(p)
+              : p.category === category.slug || p.category === category.id
           );
+          if (isUtsavCat && (categoryProducts.length === 0 || (eventsLoaded && festiveEvents.length === 0))) {
+            return null;
+          }
           return (
             <div
               key={category.id}

@@ -23,6 +23,7 @@ import {
 } from '../lib/supabaseService';
 import { getAboutByOutletId } from '../lib/aboutService';
 import { syncClosedFestiveProducts } from '../lib/festiveService';
+import { isFestiveEventExpired, isUtsavSpecialProduct } from '../lib/festiveUtils';
 import { OutletAbout, Coupon, FestiveEvent } from '../types';
 import {
   Flame,
@@ -147,13 +148,19 @@ export const HomePage: React.FC = () => {
     fetchActiveFestiveEventsForOutlet(outletId)
       .then((events) => {
         if (!isMounted) return;
-        const list = Array.isArray(events) ? events : [];
-        setFestiveEvents(list);
         const nowMs = Date.now();
-        const hasClosedActiveEvent = list.some(
-          (ev) => ev.status === 'active' && ev.bookingEndAt && new Date(ev.bookingEndAt).getTime() < nowMs
+        const rawList = Array.isArray(events) ? events : [];
+        const liveList = rawList.filter(
+          (ev) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs)
         );
-        if (hasClosedActiveEvent) {
+        setFestiveEvents(liveList);
+        const needsSync = rawList.some(
+          (ev) =>
+            ev.status === 'active' &&
+            (isFestiveEventExpired(ev, nowMs) ||
+              (ev.bookingEndAt && new Date(ev.bookingEndAt).getTime() < nowMs))
+        );
+        if (needsSync) {
           syncClosedFestiveProducts().then((res) => {
             if (isMounted && res.updatedCount > 0) {
               refreshProducts({ skipReviews: true });
@@ -759,9 +766,16 @@ export const HomePage: React.FC = () => {
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
           {categories.map((category) => {
-            const count = outletProducts.filter(
-              (p) => p.category === category.slug || p.category === category.id
+            const isUtsavCat =
+              category.slug === 'utsav_specials' || category.slug === 'utsav-specials';
+            const count = outletProducts.filter((p) =>
+              isUtsavCat
+                ? isUtsavSpecialProduct(p)
+                : p.category === category.slug || p.category === category.id
             ).length;
+            if (isUtsavCat && (count === 0 || festiveEvents.length === 0)) {
+              return null;
+            }
             return (
               <CategoryCard
                 key={category.id}

@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigation } from '../context/NavigationContext';
 import { useCart } from '../context/CartContext';
 import { useLocation } from '../context/LocationContext';
 import { useProducts } from '../context/ProductContext';
 import { useCustomer } from '../context/CustomerContext';
 import { SearchBar } from './SearchBar';
+import { PinOnboardingBubble } from './PinOnboardingBubble';
 import {
   ShoppingBag,
   Menu,
@@ -21,11 +22,14 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 const gksSquareLogo = '/images/brand/gks_contrast_logo.jpg';
 
+const PIN_ONBOARDING_ROUTES = new Set(['/', '/shop', '/categories', '/product']);
+
 export const Navbar: React.FC = () => {
   const { currentRoute, goToHome, goToShop, goToCategories, goToAbout, goToContact, goToProfile, goToOrders } =
     useNavigation();
   const { totalItemsCount, setIsCartDrawerOpen } = useCart();
-  const { selectedLocation, setIsLocationModalOpen, currentOutlet, currentZone } = useLocation();
+  const { selectedLocation, isLocationModalOpen, setIsLocationModalOpen, currentOutlet, currentZone } =
+    useLocation();
   const { outletProducts, categories } = useProducts();
   const { customer, isCustomerLoggedIn, openOtpModal, logoutCustomer } = useCustomer();
 
@@ -33,11 +37,32 @@ export const Navbar: React.FC = () => {
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
   const [isCategoriesDropdownOpen, setIsCategoriesDropdownOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
+  const [isPinOnboardingDismissed, setIsPinOnboardingDismissed] = useState(false);
 
   const userMenuRef = useRef<HTMLDivElement>(null);
   const categoriesDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Close user menu and categories dropdown when clicking outside or pressing Escape
+  const dismissPinOnboarding = useCallback(() => {
+    setIsPinOnboardingDismissed(true);
+  }, []);
+
+  useEffect(() => {
+    if (selectedLocation) {
+      setIsPinOnboardingDismissed(false);
+    }
+  }, [selectedLocation]);
+
+  const shouldShowPinOnboardingBubble =
+    !selectedLocation &&
+    !isPinOnboardingDismissed &&
+    PIN_ONBOARDING_ROUTES.has(currentRoute.path) &&
+    !isLocationModalOpen &&
+    !isMobileMenuOpen &&
+    !isSearchExpanded &&
+    !isUserMenuOpen &&
+    !isCategoriesDropdownOpen;
+
+  // Close user menu, dropdowns, mobile menu, and onboarding bubble when clicking outside or pressing Escape
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent | TouchEvent) => {
       const target = event.target as Node;
@@ -54,6 +79,9 @@ export const Navbar: React.FC = () => {
         setIsUserMenuOpen(false);
         setIsCategoriesDropdownOpen(false);
         setIsMobileMenuOpen(false);
+        if (shouldShowPinOnboardingBubble) {
+          dismissPinOnboarding();
+        }
       }
     };
 
@@ -66,7 +94,7 @@ export const Navbar: React.FC = () => {
       document.removeEventListener('touchstart', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [shouldShowPinOnboardingBubble, dismissPinOnboarding]);
 
   const isActive = (path: string) => currentRoute.path === path;
 
@@ -180,22 +208,48 @@ export const Navbar: React.FC = () => {
               </div>
 
               {/* Location Pin & Change Directly Below Outlet Name */}
-              <button
-                type="button"
-                id="header-location-button"
-                onClick={() => setIsLocationModalOpen(true)}
-                className="flex items-center gap-1 text-[11px] sm:text-xs font-semibold text-stone-700 hover:text-amber-900 transition-colors group cursor-pointer w-fit leading-tight mt-0.5"
-                title="Click to select or change delivery PIN code"
-              >
-                <MapPin className="w-3 h-3 text-amber-700 shrink-0" />
-                <span className="font-bold text-stone-900">
-                  {selectedLocation ? `PIN ${selectedLocation.pinCode}` : 'PIN 751013'}
-                </span>
-                <span className="text-[10px] sm:text-[11px] text-amber-800 font-bold underline decoration-amber-300 group-hover:decoration-amber-800 underline-offset-2 ml-0.5">
-                  Change
-                </span>
-                <ChevronDown className="w-3 h-3 text-stone-400 group-hover:text-amber-800 transition-transform group-hover:translate-y-0.5" />
-              </button>
+              <div className="relative w-fit">
+                <button
+                  type="button"
+                  id="header-location-button"
+                  onClick={() => setIsLocationModalOpen(true)}
+                  className={`flex items-center gap-1 text-[11px] sm:text-xs font-semibold transition-colors group cursor-pointer w-fit leading-tight mt-0.5 whitespace-nowrap shrink-0 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 ${
+                    selectedLocation
+                      ? 'text-stone-700 hover:text-amber-900'
+                      : 'text-amber-900 hover:text-amber-950'
+                  }`}
+                  title={
+                    selectedLocation
+                      ? 'Click to select or change delivery PIN code'
+                      : 'Enter your 6-digit delivery PIN code'
+                  }
+                >
+                  <span className="relative inline-flex items-center justify-center shrink-0">
+                    {!selectedLocation && shouldShowPinOnboardingBubble && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-full bg-amber-400/55 animate-pin-icon-ring pointer-events-none"
+                      />
+                    )}
+                    <MapPin className="relative w-3 h-3 text-amber-700 shrink-0" />
+                  </span>
+                  <span className="font-bold text-stone-900">
+                    {selectedLocation ? `PIN ${selectedLocation.pinCode}` : 'Enter PIN'}
+                  </span>
+                  {selectedLocation && (
+                    <span className="text-[10px] sm:text-[11px] text-amber-800 font-bold underline decoration-amber-300 group-hover:decoration-amber-800 underline-offset-2 ml-0.5">
+                      Change
+                    </span>
+                  )}
+                  <ChevronDown className="w-3 h-3 text-stone-400 group-hover:text-amber-800 transition-transform group-hover:translate-y-0.5 shrink-0" />
+                </button>
+
+                <PinOnboardingBubble
+                  isVisible={shouldShowPinOnboardingBubble}
+                  onOpenLocationModal={() => setIsLocationModalOpen(true)}
+                  onDismiss={dismissPinOnboarding}
+                />
+              </div>
 
               {/* Below Line: Stylish Pill Badge */}
               <div className="mt-1">
@@ -526,11 +580,15 @@ export const Navbar: React.FC = () => {
                     </div>
                     <div className="text-[11px] text-stone-700 font-medium flex items-center gap-1 mt-1">
                       <MapPin className="w-3 h-3 text-amber-800 shrink-0" />
-                      <span className="font-bold">{selectedLocation ? `PIN ${selectedLocation.pinCode}` : 'PIN 751013'}</span>
+                      <span className="font-bold">
+                        {selectedLocation ? `PIN ${selectedLocation.pinCode}` : 'Enter PIN'}
+                      </span>
                     </div>
                   </div>
                 </div>
-                <span className="text-xs font-bold text-amber-800 underline shrink-0">Change</span>
+                <span className="text-xs font-bold text-amber-800 underline shrink-0">
+                  {selectedLocation ? 'Change' : 'Select'}
+                </span>
               </div>
 
               <button

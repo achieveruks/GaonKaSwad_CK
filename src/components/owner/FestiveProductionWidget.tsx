@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { FestiveEvent, FestiveProductionItemSummary, Outlet } from '../../types';
 import { getFestiveProductionSummary, updateFestiveProductStock } from '../../lib/festiveService';
+import { isFestiveEventExpired } from '../../lib/festiveUtils';
 import { supabase, isSupabaseConfigured } from '../../lib/supabase';
 import {
   ChefHat,
@@ -13,6 +14,9 @@ import {
   AlertCircle,
   Gift,
   CheckCircle2,
+  Store,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 
 interface FestiveProductionWidgetProps {
@@ -20,6 +24,7 @@ interface FestiveProductionWidgetProps {
   outlets: Outlet[];
   token?: string | null;
   lockedOutletId?: string;
+  defaultCollapsed?: boolean;
   onPrintSheet?: (event: FestiveEvent) => void;
   onProductsChanged?: () => void;
 }
@@ -29,19 +34,25 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
   outlets,
   token,
   lockedOutletId,
+  defaultCollapsed = false,
   onPrintSheet,
   onProductsChanged,
 }) => {
   const scopedEvents = useMemo(() => {
+    const liveOnly = events.filter(
+      (ev) => ev.status !== 'completed' && !isFestiveEventExpired(ev)
+    );
     if (lockedOutletId) {
-      return events.filter(
+      return liveOnly.filter(
         (ev) => Array.isArray(ev.outletIds) && ev.outletIds.includes(lockedOutletId)
       );
     }
-    return events;
+    return liveOnly;
   }, [events, lockedOutletId]);
 
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(defaultCollapsed);
   const [selectedEventId, setSelectedEventId] = useState<string>('');
+  const [selectedOutletId, setSelectedOutletId] = useState<string>('');
   const [summary, setSummary] = useState<{
     totalBookedUnits: number;
     totalExtraBuffer: number;
@@ -77,7 +88,27 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
     [scopedEvents, selectedEventId]
   );
 
-  const activeOutletId = lockedOutletId || selectedEvent?.outletIds?.[0] || '';
+  const eventOutletIds = useMemo(() => {
+    if (!selectedEvent || !Array.isArray(selectedEvent.outletIds)) return [];
+    return Array.from(
+      new Set(selectedEvent.outletIds.map((id) => String(id || '').trim()).filter(Boolean))
+    );
+  }, [selectedEvent]);
+
+  useEffect(() => {
+    if (lockedOutletId) return;
+    if (eventOutletIds.length === 0) {
+      setSelectedOutletId('');
+      return;
+    }
+    if (!selectedOutletId || !eventOutletIds.includes(selectedOutletId)) {
+      setSelectedOutletId(eventOutletIds[0]);
+    }
+  }, [lockedOutletId, eventOutletIds, selectedOutletId]);
+
+  const activeOutletId =
+    lockedOutletId ||
+    (eventOutletIds.includes(selectedOutletId) ? selectedOutletId : eventOutletIds[0] || '');
 
   const loadSummary = useCallback(
     async (silent = false) => {
@@ -125,14 +156,14 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
         if (!silent) setIsLoading(false);
       }
     },
-    [selectedEvent, token, savingProductId]
+    [selectedEvent, activeOutletId, token, savingProductId]
   );
 
   useEffect(() => {
     if (selectedEvent && activeOutletId) {
       loadSummary(false);
     }
-  }, [selectedEvent?.id, activeOutletId]);
+  }, [selectedEvent?.id, activeOutletId, loadSummary]);
 
   // Supabase Realtime updates for pre-book orders & products (filtered & debounced)
   useEffect(() => {
@@ -291,7 +322,11 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
   return (
     <section className="bg-white border border-stone-200 rounded-2xl overflow-hidden">
       {/* Header Row */}
-      <div className="px-5 py-4 border-b border-stone-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 bg-stone-50/60">
+      <div
+        className={`px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 bg-stone-50/60 ${
+          !isCollapsed ? 'border-b border-stone-200' : ''
+        }`}
+      >
         <div className="flex items-start sm:items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-amber-800 text-white flex items-center justify-center shrink-0">
             <ChefHat className="w-4.5 h-4.5" />
@@ -313,17 +348,21 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
             {selectedEvent && (
               <p className="text-xs text-stone-500 mt-0.5">
                 {getOutletLabel(activeOutletId)} · Delivery {formatFestDate(selectedEvent.festivalDate)}
+                {isCollapsed && summary
+                  ? ` · ${summary.totalBookedUnits} Pre-Booked / ${summary.totalKitchenPrep} Total Prep`
+                  : ''}
               </p>
             )}
           </div>
         </div>
 
-        {/* Event Selector + Actions */}
+        {/* Event & Outlet Selectors + Actions */}
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedEventId}
             onChange={(e) => setSelectedEventId(e.target.value)}
             className="px-3 py-1.5 bg-white border border-stone-200 rounded-xl text-xs font-semibold text-stone-800 focus:outline-none focus:border-amber-800 cursor-pointer"
+            aria-label="Select active festival collection"
           >
             {scopedEvents.map((ev) => (
               <option key={ev.id} value={ev.id}>
@@ -331,6 +370,25 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
               </option>
             ))}
           </select>
+
+          {!lockedOutletId && eventOutletIds.length > 0 && (
+            <div className="inline-flex items-center gap-1.5 bg-white border border-stone-200 rounded-xl px-2.5 py-1.5 text-xs">
+              <Store className="w-3.5 h-3.5 text-stone-500 shrink-0" />
+              <select
+                value={activeOutletId}
+                onChange={(e) => setSelectedOutletId(e.target.value)}
+                disabled={eventOutletIds.length <= 1}
+                className="bg-transparent font-semibold text-stone-800 focus:outline-none cursor-pointer disabled:cursor-default pr-1"
+                aria-label="Select kitchen outlet for live production summary"
+              >
+                {eventOutletIds.map((oid) => (
+                  <option key={oid} value={oid}>
+                    {getOutletLabel(oid)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <button
             type="button"
@@ -352,11 +410,31 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
               <span>Print Sheet</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setIsCollapsed((prev) => !prev)}
+            aria-expanded={!isCollapsed}
+            title={isCollapsed ? 'Expand production planning' : 'Collapse production planning'}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-stone-200 hover:bg-stone-100 text-stone-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+          >
+            {isCollapsed ? (
+              <>
+                <ChevronDown className="w-3.5 h-3.5" />
+                <span>Expand</span>
+              </>
+            ) : (
+              <>
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>Collapse</span>
+              </>
+            )}
+          </button>
         </div>
       </div>
 
       {/* Inline Feedback */}
-      {feedback && (
+      {!isCollapsed && feedback && (
         <div
           className={`mx-5 mt-4 px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center gap-2 ${
             feedback.type === 'success'
@@ -373,8 +451,11 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
         </div>
       )}
 
-      {/* KPI Strip */}
-      {summary && (
+      {/* Collapsible Body: KPI Strip + Table / Error / Empty */}
+      {!isCollapsed && (
+        <>
+          {/* KPI Strip */}
+          {summary && (
         <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-stone-200 border-b border-stone-200">
           <div className="px-5 py-3.5">
             <span className="text-[11px] font-semibold text-stone-500 uppercase tracking-wider block">
@@ -577,7 +658,9 @@ export const FestiveProductionWidget: React.FC<FestiveProductionWidgetProps> = (
             </tbody>
           </table>
         </div>
-      ) : null}
+          ) : null}
+        </>
+      )}
     </section>
   );
 };

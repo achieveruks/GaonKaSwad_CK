@@ -5,24 +5,56 @@
 
 export const STORAGE_KEY_CUSTOMER_TOKEN = 'swadclick_customer_token_v1';
 
-export function getStoredCustomerToken(): string | null {
+// Keep auth token strictly in memory on top-level windows (relying on HttpOnly cookie across reloads),
+// and limit any cross-site iframe fallback to tab-scoped sessionStorage rather than localStorage.
+let memoryCustomerToken: string | null = null;
+
+function isEmbeddedIframe(): boolean {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
-    const token = window.localStorage.getItem(STORAGE_KEY_CUSTOMER_TOKEN);
-    if (!token || token === 'null' || token === 'undefined') return null;
-    return token;
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  try {
+    window.localStorage?.removeItem(STORAGE_KEY_CUSTOMER_TOKEN);
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
+export function getStoredCustomerToken(): string | null {
+  if (memoryCustomerToken) return memoryCustomerToken;
+  try {
+    if (typeof window === 'undefined') return null;
+    if (isEmbeddedIframe() && window.sessionStorage) {
+      const token = window.sessionStorage.getItem(STORAGE_KEY_CUSTOMER_TOKEN);
+      if (token && token !== 'null' && token !== 'undefined') {
+        memoryCustomerToken = token;
+        return token;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 export function setStoredCustomerToken(token: string | null | undefined): void {
+  const validToken =
+    token && typeof token === 'string' && token !== 'null' && token !== 'undefined' ? token : null;
+  memoryCustomerToken = validToken;
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    if (token && typeof token === 'string' && token !== 'null' && token !== 'undefined') {
-      window.localStorage.setItem(STORAGE_KEY_CUSTOMER_TOKEN, token);
-    } else {
-      window.localStorage.removeItem(STORAGE_KEY_CUSTOMER_TOKEN);
+    if (typeof window === 'undefined') return;
+    window.localStorage?.removeItem(STORAGE_KEY_CUSTOMER_TOKEN);
+    if (window.sessionStorage) {
+      if (validToken && isEmbeddedIframe()) {
+        window.sessionStorage.setItem(STORAGE_KEY_CUSTOMER_TOKEN, validToken);
+      } else {
+        window.sessionStorage.removeItem(STORAGE_KEY_CUSTOMER_TOKEN);
+      }
     }
   } catch {
     // Ignore storage errors in restricted contexts

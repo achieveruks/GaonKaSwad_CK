@@ -16,9 +16,35 @@ import {
 import { useAuth } from './AuthContext';
 
 const LOCATION_STORAGE_KEY = 'swadclick_location_v1';
+const RECENT_PINS_STORAGE_KEY = 'swadclick_recent_pins_v1';
+const MAX_RECENT_PINS = 5;
+
+function readStoredRecentPins(initialActivePin?: string): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const addIfValid = (raw?: string | null) => {
+    const clean = String(raw || '').trim();
+    if (/^\d{6}$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      result.push(clean);
+    }
+  };
+  addIfValid(initialActivePin);
+  try {
+    const saved = localStorage.getItem(RECENT_PINS_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((p) => addIfValid(String(p || '')));
+      }
+    }
+  } catch {}
+  return result.slice(0, MAX_RECENT_PINS);
+}
 
 interface LocationContextType {
   selectedLocation: UserLocationState | null;
+  recentPins: string[];
   outlets: Outlet[];
   allOutlets: Outlet[]; // Includes inactive for owner
   deliveryZones: DeliveryZone[];
@@ -79,6 +105,24 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return null;
     }
   });
+
+  const [recentPins, setRecentPins] = useState<string[]>(() =>
+    readStoredRecentPins(selectedLocation?.pinCode)
+  );
+
+  const recordRecentPin = useCallback((pinCode: string) => {
+    const clean = String(pinCode || '').trim();
+    if (!/^\d{6}$/.test(clean)) return;
+    setRecentPins((prev) => {
+      const next = [clean, ...prev.filter((p) => p !== clean)].slice(0, MAX_RECENT_PINS);
+      try {
+        localStorage.setItem(RECENT_PINS_STORAGE_KEY, JSON.stringify(next));
+      } catch (e) {
+        console.error('Failed to persist recent PINs in localStorage:', e);
+      }
+      return next;
+    });
+  }, []);
 
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false);
   const [pendingLocation, setPendingLocation] = useState<{
@@ -169,11 +213,12 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         freeDeliveryThreshold: outlet.freeDeliveryThreshold ?? 499,
         packagingFee: outlet.packagingFee ?? 25,
       });
+      recordRecentPin(pinCode);
       setIsLocationModalOpen(false);
       setPendingLocation(null);
       if (onDirectSuccess) onDirectSuccess();
     },
-    [selectedLocation]
+    [selectedLocation, recordRecentPin]
   );
 
   const confirmLocationSwitch = useCallback(
@@ -192,10 +237,11 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         freeDeliveryThreshold: pendingLocation.outlet.freeDeliveryThreshold ?? 499,
         packagingFee: pendingLocation.outlet.packagingFee ?? 25,
       });
+      recordRecentPin(pendingLocation.pinCode);
       setPendingLocation(null);
       setIsLocationModalOpen(false);
     },
-    [pendingLocation]
+    [pendingLocation, recordRecentPin]
   );
 
   const cancelLocationSwitch = useCallback(() => {
@@ -253,6 +299,7 @@ export const LocationProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     <LocationContext.Provider
       value={{
         selectedLocation,
+        recentPins,
         outlets: activeOutlets,
         allOutlets: outlets,
         deliveryZones: activeZones,

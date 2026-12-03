@@ -8,6 +8,7 @@ import {
   mapDbFestiveEventToFestiveEvent,
 } from './supabaseService';
 import { isSupabaseConfigured } from './supabase';
+import { isFestiveEventExpired } from './festiveUtils';
 
 const API_BASE = '/api';
 
@@ -54,7 +55,12 @@ export async function getFestiveEvents(
     if (res.ok) {
       const json = await res.json();
       if (json.success && Array.isArray(json.festiveEvents)) {
-        return json.festiveEvents.map(mapDbFestiveEventToFestiveEvent);
+        const mapped = json.festiveEvents.map(mapDbFestiveEventToFestiveEvent);
+        if (onlyActive) {
+          const nowMs = Date.now();
+          return mapped.filter((ev: FestiveEvent) => ev.status === 'active' && !isFestiveEventExpired(ev, nowMs));
+        }
+        return mapped;
       }
     }
   } catch (apiErr) {
@@ -281,15 +287,33 @@ export async function updateFestiveProductStock(
   return json;
 }
 
+let lastClientFestiveSyncAt = 0;
+
 /**
- * Idempotently sync pre-book dishes whose festive event deadline has passed
- * into Normal Listing with 0 portions (Sold Out) while keeping festiveProduct flag intact.
+ * Idempotently syncs festive lifecycle transitions:
+ * 1. Auto-completes active events whose festival date (11:59:59 PM IST) has ended
+ * 2. Deactivates & detaches dishes belonging to ended festivals (reusable afterwards)
+ * 3. Transitions closed pre-book dishes (before festival end) to Normal Listing with 0 portions
  */
-export async function syncClosedFestiveProducts(): Promise<{
+export async function syncClosedFestiveProducts(force = false): Promise<{
   success: boolean;
   updatedCount: number;
   updatedProductIds: string[];
+  completedEventIds: string[];
+  deactivatedProductIds: string[];
 }> {
+  const nowMs = Date.now();
+  if (!force && nowMs - lastClientFestiveSyncAt < 30000) {
+    return {
+      success: true,
+      updatedCount: 0,
+      updatedProductIds: [],
+      completedEventIds: [],
+      deactivatedProductIds: [],
+    };
+  }
+  lastClientFestiveSyncAt = nowMs;
+
   try {
     const res = await fetch(`${API_BASE}/festive-events/sync-closed-products`, {
       method: 'POST',
@@ -301,11 +325,20 @@ export async function syncClosedFestiveProducts(): Promise<{
         success: !!json.success,
         updatedCount: Number(json.updatedCount || 0),
         updatedProductIds: Array.isArray(json.updatedProductIds) ? json.updatedProductIds : [],
+        completedEventIds: Array.isArray(json.completedEventIds) ? json.completedEventIds : [],
+        deactivatedProductIds: Array.isArray(json.deactivatedProductIds) ? json.deactivatedProductIds : [],
       };
     }
   } catch (err) {
-    console.warn('Closed festive product sync notice:', err);
+    console.warn('Festive lifecycle sync notice:', err);
   }
-  return { success: false, updatedCount: 0, updatedProductIds: [] };
+  return {
+    success: false,
+    updatedCount: 0,
+    updatedProductIds: [],
+    completedEventIds: [],
+    deactivatedProductIds: [],
+  };
 }
+
 
